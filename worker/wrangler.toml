@@ -1,0 +1,10 @@
+name = "dingtalk-ticket-broker"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+# Secrets are NOT stored here. Set them with:
+#   npx wrangler secret put DINGTALK_CLIENT_ID
+#   npx wrangler secret put DINGTALK_CLIENT_SECRET
+#   npx wrangler secret put BROKER_TOKEN
+# or in the Cloudflare dashboard: Worker -> Settings -> Variables and Secrets.

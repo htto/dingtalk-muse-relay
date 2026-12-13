@@ -1,0 +1,8 @@
+.env
+relay.db
+*.log
+__pycache__/
+.venv/
+inbox-media/
+outbox/
+allowed_staff_id.txt
