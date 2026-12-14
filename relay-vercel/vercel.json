@@ -1,0 +1,1 @@
+{ "rewrites": [{ "source": "/dingtalk/callback", "destination": "/api/callback" }, { "source": "/health", "destination": "/api/callback" }] }
