@@ -60,6 +60,7 @@ test("ticket exchanges secret for endpoint+ticket", async () => {
   assert.equal(calls[0].url, "https://api.dingtalk.com/v1.0/gateway/connections/open");
   assert.equal(calls[0].body.clientId, "ding-test");
   assert.equal(calls[0].body.subscriptions[0].topic, "/v1.0/im/bot/messages/get");
+  assert.equal(calls[0].body.subscriptions[1].topic, "/v1.0/card/instances/callback");
 });
 
 test("access-token is cached", async () => {

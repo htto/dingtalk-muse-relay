@@ -13,6 +13,7 @@
 
 const DINGTALK_API = "https://api.dingtalk.com";
 const CHATBOT_TOPIC = "/v1.0/im/bot/messages/get";
+const CARD_CALLBACK_TOPIC = "/v1.0/card/instances/callback";
 
 let cachedAccessToken = null; // { value, expiresAtMs } per isolate, best effort
 
@@ -64,7 +65,10 @@ export async function handleTicket(env) {
   const data = await dingtalkPost("/v1.0/gateway/connections/open", {
     clientId: env.DINGTALK_CLIENT_ID,
     clientSecret: env.DINGTALK_CLIENT_SECRET,
-    subscriptions: [{ type: "CALLBACK", topic: CHATBOT_TOPIC }],
+    subscriptions: [
+      { type: "CALLBACK", topic: CHATBOT_TOPIC },
+      { type: "CALLBACK", topic: CARD_CALLBACK_TOPIC },
+    ],
     ua: "dingtalk-relay-broker/1.0",
   });
   if (!data.endpoint || !data.ticket) {

@@ -345,6 +345,9 @@ class EmotionCardTest(unittest.TestCase):
             {"text": ""}, "junk",
         ])
         self.assertEqual(buttons[0]["action"], "confirm")
+        self.assertEqual(buttons[0]["id"], "confirm")
+        self.assertTrue(buttons[0]["request"])
+        self.assertEqual(buttons[0]["params"], {"action": "confirm"})
         self.assertEqual(buttons[1]["url"], "https://example.com")
         self.assertEqual(len(buttons), 2)
 

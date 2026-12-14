@@ -561,8 +561,15 @@ class DingTalkSender:
             if item.get("url"):
                 btn["url"] = str(item["url"])
             else:
-                # Callback button: action round-trips via card private data.
-                btn["action"] = str(item.get("action") or item["text"])
+                # Callback button: the public AI-card template only sends a
+                # Stream callback when the button carries id + request=true
+                # (see dingtalk_stream CarouselCardInstance). A bare
+                # "action" field renders but clicking does nothing.
+                action = str(item.get("action") or item["text"])
+                btn["id"] = action
+                btn["request"] = True
+                btn["action"] = action
+                btn["params"] = {"action": action}
             buttons.append(btn)
         return buttons
 
@@ -1116,21 +1123,44 @@ def run_stream(
             except Exception:
                 logger.warning("unparsable card callback")
                 return AckMessage.STATUS_OK, "ignored"
+            raw = callback.data if isinstance(callback.data, dict) else {}
+            content = msg.content
+            if isinstance(content, str):
+                try:
+                    content = json.loads(content)
+                except Exception:
+                    content = {}
+            if not isinstance(content, dict):
+                content = {}
+            private = content.get("cardPrivateData") or {}
+            if not isinstance(private, dict):
+                private = {}
+            params = private.get("params") or content.get("params") or {}
+            if not isinstance(params, dict):
+                params = {}
+            action_ids = (private.get("actionIds") or private.get("actionIdList")
+                          or content.get("actionIds") or content.get("actionIdList")
+                          or [])
+            if isinstance(action_ids, str):
+                action_ids = [action_ids]
+            action = (params.get("action")
+                      or (action_ids[0] if action_ids else "")
+                      or content.get("action") or content.get("actionId") or "")
+            logger.info(
+                "card callback received action=%s allowlisted=%s "
+                "content_keys=%s private_keys=%s",
+                action,
+                (not config.allowed_staff_ids
+                 or msg.user_id in config.allowed_staff_ids),
+                sorted(content.keys()), sorted(private.keys()))
             if config.allowed_staff_ids and msg.user_id not in config.allowed_staff_ids:
                 logger.info("ignored card callback from non-allowlisted user")
-                return AckMessage.STATUS_OK, "ignored"
-            params = {}
-            content = msg.content if isinstance(msg.content, dict) else {}
-            private = content.get("cardPrivateData") or {}
-            if isinstance(private, dict):
-                params = private.get("params") or {}
-            action = (params.get("action") or content.get("action")
-                      or content.get("actionId") or "")
+                return AckMessage.STATUS_OK, {}
             row = {
                 "id": uuid.uuid4().hex,
                 "sender_staff_id": msg.user_id,
                 "sender_nick": None,
-                "conversation_id": msg.space_id or None,
+                "conversation_id": raw.get("spaceId") or msg.space_id or None,
                 "conversation_type": "1",
                 "conversation_title": None,
                 "message_type": "card_callback",
@@ -1144,7 +1174,7 @@ def run_stream(
             }
             if queue.add(row):
                 logger.info("queued card callback action=%s", action)
-            return AckMessage.STATUS_OK, "OK"
+            return AckMessage.STATUS_OK, {}
 
     client.register_callback_handler(
         dingtalk_stream.chatbot.ChatbotMessage.TOPIC, RelayHandler()
