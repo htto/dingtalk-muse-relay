@@ -154,6 +154,14 @@ class Config:
         self.card_template_id = os.environ.get(
             "CARD_TEMPLATE_ID", "382e4302-551d-4880-bf29-a30acfab2e71.schema"
         ).strip()
+        # Minimal self-built choice-card template (no title, no thumbs
+        # up/down footer): variables content (markdown) + btns (JSON
+        # string). Button/choice cards use this; streaming progress
+        # keeps the public AI template above.
+        self.choice_card_template_id = os.environ.get(
+            "CHOICE_CARD_TEMPLATE_ID",
+            "0c6a1fd5-6c6b-47b5-b578-080212174c3f.schema",
+        ).strip()
 
     @property
     def broker_mode(self) -> bool:
@@ -427,6 +435,10 @@ class DingTalkSender:
         # Last text shown on a button card, so a click can re-render the
         # same card without buttons instead of blanking the question.
         self._card_texts: dict[str, str] = {}
+        # card_instance_id -> "choice" | "ai", so updates use the right
+        # template variables. outTrackId prefixes (choice-/ai-) carry
+        # the same information across bridge restarts.
+        self._card_kinds: dict[str, str] = {}
 
     # -- session webhook (preferred, no extra permission needed) ---------- #
     def _send_session_webhook(self, row: dict, text: str) -> dict:
@@ -581,6 +593,43 @@ class DingTalkSender:
         }
 
     @staticmethod
+    def _choice_button(btn: dict) -> dict:
+        """One button in the minimal template's btns JSON format."""
+        action = str(btn.get("action") or btn.get("id") or btn.get("text") or "")
+        text = str(btn.get("text") or action)
+        color = str(btn.get("color") or "")
+        if action in {"confirm", "approve", "allow", "yes", "ok"} or \
+                text in {"确认", "确定", "同意", "允许", "是", "好"}:
+            color = "blue"
+        elif action in {"cancel", "deny", "reject", "no"} or \
+                text in {"取消", "拒绝", "不", "否"}:
+            color = "gray"
+        elif color not in {"blue", "gray"}:
+            color = "blue"
+        if btn.get("url"):
+            event = {"type": "openLink", "params": {"url": str(btn["url"])}}
+        else:
+            event = {"type": "sendCardRequest",
+                     "params": {"actionId": action,
+                                "params": {"action": action}}}
+        return {"text": text, "color": color, "status": "normal",
+                "event": event}
+
+    @classmethod
+    def _choice_card_data(cls, text: str, buttons: list | None = None) -> dict:
+        btns = [cls._choice_button(b) for b in (buttons or [])]
+        return {"content": text,
+                "btns": json.dumps(btns, ensure_ascii=False)}
+
+    def _card_kind(self, card_instance_id: str) -> str:
+        kind = self._card_kinds.get(card_instance_id)
+        if kind:
+            return kind
+        if str(card_instance_id).startswith("choice"):
+            return "choice"
+        return "ai"
+
+    @staticmethod
     def normalize_buttons(raw) -> list:
         buttons = []
         for item in (raw or [])[:6]:
@@ -604,11 +653,26 @@ class DingTalkSender:
 
     def create_ai_card(self, row: dict) -> str:
         """Create+deliver an AI card placeholder; returns outTrackId."""
-        out_track_id = uuid.uuid4().hex
+        return self._create_card(row, "ai", self.config.card_template_id,
+                                 self._card_data("", 1))
+
+    def create_choice_card(self, row: dict, text: str,
+                           buttons: list | None = None) -> str:
+        """Create+deliver a minimal choice card; returns outTrackId."""
+        card_id = self._create_card(
+            row, "choice", self.config.choice_card_template_id,
+            self._choice_card_data(text, buttons))
+        if buttons:
+            self._card_texts[card_id] = text
+        return card_id
+
+    def _create_card(self, row: dict, kind: str, template_id: str,
+                     param_map: dict) -> str:
+        out_track_id = kind + uuid.uuid4().hex
         body = {
-            "cardTemplateId": self.config.card_template_id,
+            "cardTemplateId": template_id,
             "outTrackId": out_track_id,
-            "cardData": {"cardParamMap": self._card_data("", 1)},
+            "cardData": {"cardParamMap": param_map},
             "callbackType": "STREAM",
             "imGroupOpenSpaceModel": {"supportForward": True},
             "imRobotOpenSpaceModel": {"supportForward": True},
@@ -628,6 +692,7 @@ class DingTalkSender:
         if isinstance(resp, dict) and resp.get("code"):
             raise RuntimeError("card create error %s: %s"
                                % (resp.get("code"), str(resp.get("message"))[:200]))
+        self._card_kinds[out_track_id] = kind
         return out_track_id
 
     def stream_ai_card(self, card_instance_id: str, text: str,
@@ -650,10 +715,14 @@ class DingTalkSender:
         """
         base = self._card_texts.get(card_instance_id, "").strip()
         text = (base + "\n\n" if base else "") + "已收到你的选择，处理中…"
+        if self._card_kind(card_instance_id) == "choice":
+            param_map = self._choice_card_data(text, None)
+        else:
+            param_map = self._card_data(text, 3, None)
         resp = _post_json(
             "https://api.dingtalk.com/v1.0/card/instances",
             {"outTrackId": card_instance_id,
-             "cardData": {"cardParamMap": self._card_data(text, 3, None)}},
+             "cardData": {"cardParamMap": param_map}},
             headers=self._card_headers(), timeout=15, method="PUT")
         if isinstance(resp, dict) and resp.get("code"):
             raise RuntimeError("card button-clear error %s: %s"
@@ -661,13 +730,18 @@ class DingTalkSender:
 
     def finish_ai_card(self, card_instance_id: str, text: str,
                        buttons: list | None = None) -> None:
+        """Finalize a card with the variables of its own template."""
         if buttons:
             self._card_texts[card_instance_id] = text
-        self.stream_ai_card(card_instance_id, text, finished=True)
+        if self._card_kind(card_instance_id) == "choice":
+            param_map = self._choice_card_data(text, buttons)
+        else:
+            self.stream_ai_card(card_instance_id, text, finished=True)
+            param_map = self._card_data(text, 3, buttons)
         resp = _post_json(
             "https://api.dingtalk.com/v1.0/card/instances",
             {"outTrackId": card_instance_id,
-             "cardData": {"cardParamMap": self._card_data(text, 3, buttons)}},
+             "cardData": {"cardParamMap": param_map}},
             headers=self._card_headers(), timeout=15, method="PUT")
         if isinstance(resp, dict) and resp.get("code"):
             raise RuntimeError("card finish error %s: %s"
@@ -681,11 +755,10 @@ class DingTalkSender:
                "robot_code": self.config.robot_code}
         if buttons and self.config.card_mode != "off":
             try:
-                card_id = self.create_ai_card(row)
-                self.finish_ai_card(card_id, text, buttons)
-                return "ai_card"
+                self.create_choice_card(row, text, buttons)
+                return "choice_card"
             except Exception as exc:
-                logger.warning("proactive AI card failed, text fallback: %s", exc)
+                logger.warning("proactive choice card failed, text fallback: %s", exc)
         self._send_openapi(row, text)
         return "openapi"
 
@@ -1016,11 +1089,17 @@ def make_handler(
                     and hasattr(sender, "finish_ai_card"):
                 try:
                     card_id = row.get("card_instance_id")
-                    if not card_id:
-                        card_id = sender.create_ai_card(row)
+                    if not card_id and buttons and \
+                            hasattr(sender, "create_choice_card"):
+                        card_id = sender.create_choice_card(row, text, buttons)
                         queue.set_card(msg_id, card_id)
-                    sender.finish_ai_card(card_id, text, buttons)
-                    channel = "ai_card"
+                        channel = "choice_card"
+                    else:
+                        if not card_id:
+                            card_id = sender.create_ai_card(row)
+                            queue.set_card(msg_id, card_id)
+                        sender.finish_ai_card(card_id, text, buttons)
+                        channel = "ai_card"
                 except Exception as exc:
                     logger.warning("AI card finish failed, falling back to text: %s", exc)
             if channel is None:

@@ -416,3 +416,56 @@ class EmotionCardTest(unittest.TestCase):
         body = post.call_args[0][1]
         self.assertEqual(body["cardTemplateId"], config.card_template_id)
         self.assertTrue(body["openSpaceId"].endswith("staff-pauline"))
+
+
+class ChoiceCardTests(unittest.TestCase):
+    def test_choice_card_data_buttons(self):
+        buttons = bridge.DingTalkSender.normalize_buttons([
+            {"text": "取消", "action": "cancel"},
+            {"text": "确认", "action": "confirm"},
+        ])
+        data = bridge.DingTalkSender._choice_card_data("继续吗？", buttons)
+        self.assertEqual(data["content"], "继续吗？")
+        btns = json.loads(data["btns"])
+        self.assertEqual(btns[0]["color"], "gray")
+        self.assertEqual(btns[1]["color"], "blue")
+        self.assertEqual(btns[1]["event"]["type"], "sendCardRequest")
+        self.assertEqual(btns[1]["event"]["params"]["actionId"], "confirm")
+        self.assertEqual(btns[1]["event"]["params"]["params"],
+                         {"action": "confirm"})
+
+    def test_create_choice_card_payload(self):
+        config = bridge.Config()
+        sender = bridge.DingTalkSender(config)
+        row = {"sender_staff_id": "staff-x", "conversation_type": "1"}
+        buttons = bridge.DingTalkSender.normalize_buttons(
+            [{"text": "确认", "action": "confirm"}])
+        with unittest.mock.patch.object(bridge, "_post_json",
+                                        return_value={}) as post, \
+                unittest.mock.patch.object(sender, "_access_token",
+                                           return_value="tok"):
+            card_id = sender.create_choice_card(row, "问题", buttons)
+        self.assertTrue(card_id.startswith("choice"))
+        body = post.call_args[0][1]
+        self.assertEqual(body["cardTemplateId"],
+                         config.choice_card_template_id)
+        param_map = body["cardData"]["cardParamMap"]
+        self.assertEqual(param_map["content"], "问题")
+        self.assertEqual(json.loads(param_map["btns"])[0]["text"], "确认")
+
+    def test_clear_and_finish_choice_card_use_choice_vars(self):
+        config = bridge.Config()
+        sender = bridge.DingTalkSender(config)
+        sender._card_texts["choiceabc"] = "原问题"
+        with unittest.mock.patch.object(bridge, "_post_json",
+                                        return_value={}) as post, \
+                unittest.mock.patch.object(sender, "_access_token",
+                                           return_value="tok"):
+            sender.clear_card_buttons("choiceabc")
+            sender.finish_ai_card("choiceabc", "最终答复")
+        clear_map = post.call_args_list[0][0][1]["cardData"]["cardParamMap"]
+        self.assertEqual(json.loads(clear_map["btns"]), [])
+        self.assertIn("原问题", clear_map["content"])
+        finish_map = post.call_args_list[1][0][1]["cardData"]["cardParamMap"]
+        self.assertEqual(finish_map["content"], "最终答复")
+        self.assertNotIn("msgContent", finish_map)
