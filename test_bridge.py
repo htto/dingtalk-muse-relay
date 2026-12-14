@@ -350,7 +350,7 @@ class EmotionCardTest(unittest.TestCase):
 
     def test_card_data_buttons(self):
         data = bridge.DingTalkSender._card_data("hi", 3, [{"text": "确认", "action": "confirm"}])
-        self.assertEqual(data["flowStatus"], 3)
+        self.assertEqual(data["flowStatus"], "3")
         self.assertIn("msgButtons", json.loads(data["sys_full_json_obj"]))
 
     def test_create_ai_card_payload(self):

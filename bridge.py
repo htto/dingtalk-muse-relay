@@ -547,7 +547,7 @@ class DingTalkSender:
         return {
             "msgContent": text,
             "staticMsgContent": "",
-            "flowStatus": flow_status,
+            "flowStatus": str(flow_status),
             "sys_full_json_obj": json.dumps(sys_obj, ensure_ascii=False),
         }
 
