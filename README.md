@@ -216,3 +216,71 @@ Muse 会给你一个安全填写页面，你在那里填 token。
 - **自愈**：Stream 断开进程不死，标记 `needs_ticket`/`needs_access_token` 等待 broker_helper 投递新票据/token。
 
 密钥说明：DingTalk Client Secret 只放在 Cloudflare Worker Secrets（`worker/` 票据代理）或你自己设备的 `.env`，绝不进代码仓库、聊天或日志；桥接只持有短时 ticket/access-token（内存）。
+
+## Webhook + D1 队列模式（v2，推荐，免长连接）
+
+Stream 长连接在桥所在机器重启/断连期间会丢消息（钉钉不排队补发）。
+v2 把接收端搬到 Cloudflare Worker：消息先落 D1 队列，Muse 侧随时
+领取，VM 重启不丢消息，也不再需要 ticket 投递和看门狗。
+
+```
+钉钉机器人 HTTP 回调 ──► Worker /dingtalk/callback
+                          │ 验签（Client Secret HMAC）+ allowlist
+                          │ 立即贴 🤔、媒体下载转存
+                          ▼
+                        D1 队列（去重、first-click dedupe）
+                          ▲
+        queue_poller.py ──┘  claim / reply / send（Bearer BROKER_TOKEN，
+        （Muse 侧轮询）     token 走 Muse 安全连接器，不落盘）
+                          │
+        Worker 用机器人 OpenAPI / sessionWebhook 回复，撤 🤔 贴 👌
+```
+
+### 部署步骤
+
+1. Cloudflare 建 D1：`npx wrangler d1 create dingtalk-relay`（免费档
+   足够，不用绑卡），或在 dashboard 的 Storage & Databases → D1 里建。
+2. 建表：`npx wrangler d1 execute dingtalk-relay --remote --file=worker/schema.sql`，
+   或把 `worker/schema.sql` 粘贴到 dashboard 的 D1 Console 执行。
+3. 给 Worker 绑定 D1：dashboard 里 Worker → Settings → Bindings →
+   Add → D1 database，变量名填 `DB`，选刚建的库；或按
+   `worker/wrangler.toml` 注释取消注释填 `database_id` 后部署。
+4. Worker Variables/Secrets 里加 `ALLOWED_STAFF_IDS`（你的 staff_id，
+   逗号分隔可多个；可设为 Secret）。原有三个 Secret
+   （`DINGTALK_CLIENT_ID`/`DINGTALK_CLIENT_SECRET`/`BROKER_TOKEN`）不变。
+   机器人 HTTP 回调是明文 JSON + Client Secret 签名，不需要额外的
+   Token/AESKey；只有加密事件订阅回调才需要 `CALLBACK_TOKEN`/
+   `CALLBACK_AES_KEY` 两个 Secret（代码已兼容）。
+5. 部署新版 Worker 代码（`worker/src/index.js`），访问 `/health`
+   应返回 `{"ok":true,"queue":true,"pending":0}`。
+6. **切换接收模式（最后一步，切换前先停旧桥避免双收）**：钉钉开发者
+   后台 → 应用 → 机器人 → 消息接收模式改为 **HTTP 回调**，消息接收
+   地址填 `https://<worker>.workers.dev/dingtalk/callback`，保存并
+   发布新版本。卡片按钮回调走同一地址（Worker 建卡时
+   `callbackType=HTTP`，可用 `CARD_CALLBACK_TYPE` 覆盖）。
+7. Muse 侧改用 `queue_poller.py` 轮询 `/queue/status`/`claim`，
+   处理后 `reply`（可带极简卡片 `buttons`）/`ack`/`release`；
+   入站媒体用 `media` 子命令下载到本地再读。
+
+### 切换与回滚
+
+- 切换前新旧可并行验证：Worker 先部署好（`/health` 的 `queue:true`），
+  旧 Stream 桥照常工作；真正切换只是第 6 步改接收模式。
+- 回滚：机器人接收模式改回 Stream 并发布，重启旧桥 + broker_helper
+  投递 ticket/access-token 即可；D1 里未领取的消息不会丢，切回
+  HTTP 后继续领取。
+- 注意：同一时刻只开一种接收模式，避免消息双收或按钮回调无订阅。
+
+### v2 API（Bearer BROKER_TOKEN）
+
+| 接口 | 说明 |
+|---|---|
+| `POST /dingtalk/callback` | 钉钉回调入口（验签，非 Bearer） |
+| `GET /queue/status` | pending 计数与各状态计数 |
+| `POST /queue/claim` `{"limit":10}` | 领取 pending（10 分钟未回复自动回队列） |
+| `POST /queue/release` / `POST /queue/ack` `{"id":...}` | 放回队列 / 标记已处理 |
+| `POST /reply` `{"id","text","buttons"?}` | 回复文本或极简选择卡；重复回复 409 |
+| `POST /reply-file` `{"id","filename","content_base64"}` | 回复文件（≤20MB） |
+| `POST /send` `{"text","buttons"?,"staff_id"?,"conversation_id"?}` | 主动私聊/群聊 |
+| `GET /media/<message-id>` | 下载入站媒体（D1 blob，超 1.5MB 只存 downloadCode 标记） |
+| `POST /ticket` / `POST /access-token` | 旧 Stream 桥回退用，保留 |

@@ -3,8 +3,27 @@ main = "src/index.js"
 compatibility_date = "2026-01-01"
 workers_dev = true
 
+# D1 queue for the webhook path (v2). Create the database, apply
+# schema.sql, then uncomment and fill in database_id:
+#   npx wrangler d1 create dingtalk-relay
+#   npx wrangler d1 execute dingtalk-relay --remote --file=schema.sql
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "dingtalk-relay"
+# database_id = "<your-d1-database-id>"
+
+# Non-secret vars (dashboard: Worker -> Settings -> Variables and Secrets).
+# [vars]
+# ALLOWED_STAFF_IDS = "<your-staff-id>"
+# CHOICE_CARD_TEMPLATE_ID = "<your-template-id>.schema"
+# CARD_CALLBACK_TYPE = "HTTP"
+
 # Secrets are NOT stored here. Set them with:
 #   npx wrangler secret put DINGTALK_CLIENT_ID
 #   npx wrangler secret put DINGTALK_CLIENT_SECRET
 #   npx wrangler secret put BROKER_TOKEN
 # or in the Cloudflare dashboard: Worker -> Settings -> Variables and Secrets.
+# ALLOWED_STAFF_IDS may also be set as a Secret if you prefer not to
+# expose the staff id in plain vars. CALLBACK_TOKEN / CALLBACK_AES_KEY
+# are only needed for encrypted event-subscription callbacks; the robot
+# HTTP callback is plain JSON signed with the Client Secret.

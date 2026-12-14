@@ -1,19 +1,52 @@
-// DingTalk ticket broker for Cloudflare Workers.
+// DingTalk relay Worker for Cloudflare Workers (v2: webhook + D1 queue).
+//
+// Two roles in one Worker:
+//   1. Ticket broker (legacy Stream bridge fallback):
+//        POST /ticket, POST /access-token   (Bearer BROKER_TOKEN)
+//   2. Webhook queue (new main path, no long connection on the VM):
+//        POST /dingtalk/callback  DingTalk robot HTTP callback -> D1 queue
+//        GET  /queue/status       (Bearer) pending counts
+//        POST /queue/claim        (Bearer) claim pending messages
+//        POST /queue/release      (Bearer) return a claimed message
+//        POST /queue/ack          (Bearer) mark handled without replying
+//        POST /reply              (Bearer) reply text / choice-card buttons
+//        POST /reply-file         (Bearer) reply with a file (base64)
+//        POST /send               (Bearer) proactive DM / group message
+//        GET  /media/:id          (Bearer) download stored inbound media
+//        GET  /health             (no auth)
 //
 // This Worker is the ONLY place that holds the DingTalk Client Secret
-// (as a Worker Secret, never in code). It exchanges the secret for
-// short-lived credentials that the bridge on Muse's machine can use:
-//
-//   GET  /health        -> {"ok": true}                      (no auth)
-//   POST /ticket        -> {"endpoint": ..., "ticket": ...}  (Bearer BROKER_TOKEN)
-//   POST /access-token  -> {"accessToken": ..., "expireIn": ...}
+// (as a Worker Secret, never in code). Messages land in D1 first, so a
+// VM restart on the Muse side no longer loses DingTalk messages: the
+// poller claims them whenever it comes back.
 //
 // Required Worker Secrets:
 //   DINGTALK_CLIENT_ID, DINGTALK_CLIENT_SECRET, BROKER_TOKEN
+// Required binding:
+//   DB  (D1 database, schema in worker/schema.sql)
+// Optional vars/secrets:
+//   ALLOWED_STAFF_IDS       comma-separated staff ids allowed to talk
+//   CHOICE_CARD_TEMPLATE_ID minimal choice-card template id
+//   CARD_CALLBACK_TYPE      "HTTP" (default) or "STREAM"
+//   CALLBACK_TOKEN, CALLBACK_AES_KEY
+//                           only for encrypted event-subscription style
+//                           callbacks; the robot HTTP callback itself is
+//                           plain JSON signed with the Client Secret.
 
 const DINGTALK_API = "https://api.dingtalk.com";
 const CHATBOT_TOPIC = "/v1.0/im/bot/messages/get";
 const CARD_CALLBACK_TOPIC = "/v1.0/card/instances/callback";
+const DEFAULT_CHOICE_TEMPLATE = "0c6a1fd5-6c6b-47b5-b578-080212174c3f.schema";
+const SESSION_WEBHOOK_HOSTS = new Set([
+  "oapi.dingtalk.com",
+  "api.dingtalk.com",
+]);
+const CLAIM_LEASE_MS = 10 * 60 * 1000;
+const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
+const EMOTIONS = {
+  thinking: ["2659900", "🤔思考中"],
+  done: ["133501", "👌搞定啦"],
+};
 
 let cachedAccessToken = null; // { value, expiresAtMs } per isolate, best effort
 
@@ -41,10 +74,27 @@ function authorized(request, env) {
   return tokenMatches(match ? match[1] : "", env.BROKER_TOKEN || "");
 }
 
-async function dingtalkPost(path, payload) {
+function robotCode(env) {
+  return env.DINGTALK_ROBOT_CODE || env.DINGTALK_CLIENT_ID;
+}
+
+function allowedStaffIds(env) {
+  return new Set(
+    String(env.ALLOWED_STAFF_IDS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// DingTalk API helpers
+// ---------------------------------------------------------------------------
+
+async function dingtalkPost(path, payload, headers = {}, method = "POST") {
   const resp = await fetch(DINGTALK_API + path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    method,
+    headers: { "Content-Type": "application/json", Accept: "application/json", ...headers },
     body: JSON.stringify(payload),
   });
   const text = await resp.text();
@@ -56,7 +106,10 @@ async function dingtalkPost(path, payload) {
   }
   if (!resp.ok) {
     // Do not echo DingTalk's body back: it may contain credential details.
-    throw new Error(`dingtalk HTTP ${resp.status}`);
+    throw new Error(`dingtalk HTTP ${resp.status} ${data.code || ""}`.trim());
+  }
+  if (data && data.code) {
+    throw new Error(`dingtalk error ${data.code}: ${String(data.message || "").slice(0, 160)}`);
   }
   return data;
 }
@@ -97,28 +150,730 @@ export async function handleAccessToken(env) {
   return { accessToken: data.accessToken, expireIn };
 }
 
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    if (url.pathname === "/health" && request.method === "GET") {
-      return json({ ok: true });
+async function accessToken(env) {
+  return (await handleAccessToken(env)).accessToken;
+}
+
+async function emotion(env, row, action, kind = "thinking") {
+  if (!row.id || !row.conversation_id) return;
+  const [emotionId, emotionName] = EMOTIONS[kind] || EMOTIONS.thinking;
+  await dingtalkPost(
+    "/v1.0/robot/emotion/" + action,
+    {
+      robotCode: robotCode(env),
+      openMsgId: row.id,
+      openConversationId: row.conversation_id,
+      emotionType: 2,
+      emotionName,
+      textEmotion: {
+        emotionId,
+        emotionName,
+        text: emotionName,
+        backgroundId: "im_bg_1",
+      },
+    },
+    { "x-acs-dingtalk-access-token": await accessToken(env) },
+  );
+}
+
+function chunks(text, size = 1800) {
+  const out = [];
+  let rest = String(text || "");
+  while (rest.length > size) {
+    out.push(rest.slice(0, size));
+    rest = rest.slice(size);
+  }
+  if (rest || !out.length) out.push(rest);
+  return out;
+}
+
+async function sendOpenApiMessage(env, row, msgKey, msgParam) {
+  const headers = { "x-acs-dingtalk-access-token": await accessToken(env) };
+  if (String(row.conversation_type) === "2" && row.conversation_id) {
+    return dingtalkPost(
+      "/v1.0/robot/groupMessages/send",
+      {
+        robotCode: robotCode(env),
+        openConversationId: row.conversation_id,
+        msgKey,
+        msgParam: JSON.stringify(msgParam),
+      },
+      headers,
+    );
+  }
+  return dingtalkPost(
+    "/v1.0/robot/oToMessages/batchSend",
+    {
+      robotCode: robotCode(env),
+      userIds: [row.sender_staff_id],
+      msgKey,
+      msgParam: JSON.stringify(msgParam),
+    },
+    headers,
+  );
+}
+
+async function sendText(env, row, text) {
+  // Prefer the session webhook while it is still valid (no extra
+  // permission needed); fall back to the robot OpenAPI.
+  const webhook = row.session_webhook || "";
+  const expires = Number(row.session_expires_at || 0);
+  if (webhook && expires > Date.now() + 30_000) {
+    try {
+      const host = new URL(webhook).hostname;
+      if (SESSION_WEBHOOK_HOSTS.has(host)) {
+        for (const chunk of chunks(text)) {
+          const payload = { msgtype: "text", text: { content: chunk } };
+          if (String(row.conversation_type) === "2" && row.sender_staff_id) {
+            payload.at = { atUserIds: [row.sender_staff_id] };
+          }
+          const resp = await fetch(webhook, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (data.errcode) throw new Error(`session webhook errcode=${data.errcode}`);
+        }
+        return "session_webhook";
+      }
+    } catch (err) {
+      console.error("session webhook failed, OpenAPI fallback:", err.message);
     }
-    if (request.method !== "POST" || !["/ticket", "/access-token"].includes(url.pathname)) {
-      return json({ error: "not found" }, 404);
+  }
+  for (const chunk of chunks(text)) {
+    const msgParam = { content: chunk };
+    if (String(row.conversation_type) === "2" && row.sender_staff_id) {
+      msgParam.atUserIds = [row.sender_staff_id];
     }
-    if (!env.DINGTALK_CLIENT_ID || !env.DINGTALK_CLIENT_SECRET || !env.BROKER_TOKEN) {
-      return json({ error: "broker not configured" }, 500);
-    }
-    if (!authorized(request, env)) {
+    await sendOpenApiMessage(env, row, "sampleText", msgParam);
+  }
+  return "openapi";
+}
+
+// ---------------------------------------------------------------------------
+// Minimal choice card (content + btns), same shape as the Stream bridge
+// ---------------------------------------------------------------------------
+
+export function choiceButton(btn) {
+  const action = String(btn.action || btn.id || btn.text || "");
+  const text = String(btn.text || action);
+  let color = String(btn.color || "");
+  if (["confirm", "approve", "allow", "yes", "ok"].includes(action) ||
+      ["确认", "确定", "同意", "允许", "是", "好"].includes(text)) {
+    color = "blue";
+  } else if (["cancel", "deny", "reject", "no"].includes(action) ||
+      ["取消", "拒绝", "不", "否"].includes(text)) {
+    color = "gray";
+  } else if (!["blue", "gray"].includes(color)) {
+    color = "blue";
+  }
+  const event = btn.url
+    ? { type: "openLink", params: { url: String(btn.url) } }
+    : { type: "sendCardRequest", params: { actionId: action, params: { action } } };
+  return { text, color, status: "normal", event };
+}
+
+export function choiceCardData(text, buttons = null) {
+  const btns = (buttons || []).slice(0, 6).map(choiceButton);
+  return { content: String(text || ""), btns: JSON.stringify(btns) };
+}
+
+async function createChoiceCard(env, row, text, buttons) {
+  const outTrackId = "choice" + crypto.randomUUID().replaceAll("-", "");
+  const body = {
+    cardTemplateId: env.CHOICE_CARD_TEMPLATE_ID || DEFAULT_CHOICE_TEMPLATE,
+    outTrackId,
+    cardData: { cardParamMap: choiceCardData(text, buttons) },
+    callbackType: env.CARD_CALLBACK_TYPE || "HTTP",
+    imGroupOpenSpaceModel: { supportForward: true },
+    imRobotOpenSpaceModel: { supportForward: true },
+  };
+  if (String(row.conversation_type) === "2" && row.conversation_id) {
+    body.openSpaceId = "dtv1.card//IM_GROUP." + row.conversation_id;
+    body.imGroupOpenDeliverModel = { robotCode: robotCode(env) };
+  } else if (row.sender_staff_id) {
+    body.openSpaceId = "dtv1.card//IM_ROBOT." + row.sender_staff_id;
+    body.imRobotOpenDeliverModel = { spaceType: "IM_ROBOT" };
+  } else {
+    throw new Error("card needs sender_staff_id or group conversation_id");
+  }
+  await dingtalkPost("/v1.0/card/instances/createAndDeliver", body, {
+    "x-acs-dingtalk-access-token": await accessToken(env),
+  });
+  if (env.DB) {
+    await env.DB.prepare(
+      "INSERT OR REPLACE INTO cards (card_instance_id, text, created_at) VALUES (?, ?, ?)",
+    ).bind(outTrackId, String(text || ""), Date.now()).run().catch(() => {});
+  }
+  return outTrackId;
+}
+
+async function updateChoiceCard(env, cardInstanceId, text, buttons = null) {
+  await dingtalkPost(
+    "/v1.0/card/instances",
+    {
+      outTrackId: cardInstanceId,
+      cardData: { cardParamMap: choiceCardData(text, buttons) },
+    },
+    { "x-acs-dingtalk-access-token": await accessToken(env) },
+    "PUT",
+  );
+}
+
+async function clearCardButtons(env, cardInstanceId) {
+  let base = "";
+  if (env.DB) {
+    const row = await env.DB.prepare(
+      "SELECT text FROM cards WHERE card_instance_id = ?",
+    ).bind(cardInstanceId).first().catch(() => null);
+    base = (row && row.text) || "";
+  }
+  const text = (base ? base + "\n\n" : "") + "已收到你的选择，处理中…";
+  await updateChoiceCard(env, cardInstanceId, text, null);
+}
+
+// ---------------------------------------------------------------------------
+// Callback verification / decryption
+// ---------------------------------------------------------------------------
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function bytesToBase64(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+async function hmacSha256Base64(secret, message) {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message));
+  return bytesToBase64(new Uint8Array(sig));
+}
+
+// Robot HTTP callback: plain JSON, headers timestamp + sign where
+// sign = Base64(HmacSHA256(timestamp + "\n" + clientSecret, clientSecret)).
+export async function verifyRobotSignature(env, timestamp, sign, nowMs = Date.now()) {
+  if (!timestamp || !sign || !env.DINGTALK_CLIENT_SECRET) return false;
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > 3600_000) return false;
+  const expected = await hmacSha256Base64(
+    env.DINGTALK_CLIENT_SECRET,
+    `${timestamp}\n${env.DINGTALK_CLIENT_SECRET}`,
+  );
+  return tokenMatches(sign, expected);
+}
+
+async function sha1Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Encrypted event-subscription style callback (optional): body
+// {"encrypt": "..."} with ?signature&timestamp&nonce. Signature is
+// SHA1 of the sorted [token, timestamp, nonce, encrypt]. Plaintext is
+// random16 + msgLen(4, BE) + msg + ownerKey, AES-256-CBC with
+// key = base64decode(aesKey + "="), iv = key[0:16].
+export async function decryptCallback(env, signature, timestamp, nonce, encrypt) {
+  if (!env.CALLBACK_TOKEN || !env.CALLBACK_AES_KEY) {
+    throw new Error("encrypted callback not configured");
+  }
+  const parts = [env.CALLBACK_TOKEN, String(timestamp), String(nonce), encrypt].sort();
+  const expected = await sha1Hex(parts.join(""));
+  if (!tokenMatches(String(signature || ""), expected)) {
+    throw new Error("callback signature mismatch");
+  }
+  const keyBytes = base64ToBytes(env.CALLBACK_AES_KEY + "=");
+  const key = await crypto.subtle.importKey("raw", keyBytes, "AES-CBC", false, [
+    "decrypt",
+    "encrypt",
+  ]);
+  const plain = new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-CBC", iv: keyBytes.slice(0, 16) },
+      key,
+      base64ToBytes(encrypt),
+    ),
+  );
+  const msgLen = new DataView(plain.buffer, plain.byteOffset).getUint32(16, false);
+  const msg = new TextDecoder().decode(plain.slice(20, 20 + msgLen));
+  return msg;
+}
+
+export async function encryptCallbackReply(env, msg, timestamp, nonce) {
+  const keyBytes = base64ToBytes(env.CALLBACK_AES_KEY + "=");
+  const key = await crypto.subtle.importKey("raw", keyBytes, "AES-CBC", false, ["encrypt"]);
+  const msgBytes = new TextEncoder().encode(msg);
+  const owner = new TextEncoder().encode(env.DINGTALK_CLIENT_ID || "");
+  const buf = new Uint8Array(16 + 4 + msgBytes.length + owner.length);
+  crypto.getRandomValues(buf.slice(0, 16));
+  new DataView(buf.buffer).setUint32(16, msgBytes.length, false);
+  buf.set(msgBytes, 20);
+  buf.set(owner, 20 + msgBytes.length);
+  const cipher = await crypto.subtle.encrypt(
+    { name: "AES-CBC", iv: keyBytes.slice(0, 16) },
+    key,
+    buf,
+  );
+  const encrypt = bytesToBase64(new Uint8Array(cipher));
+  const parts = [env.CALLBACK_TOKEN, String(timestamp), String(nonce), encrypt].sort();
+  return {
+    msg_signature: await sha1Hex(parts.join("")),
+    encrypt,
+    timeStamp: String(timestamp),
+    nonce: String(nonce),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Inbound normalization
+// ---------------------------------------------------------------------------
+
+function extractText(payload) {
+  const type = payload.msgtype || payload.messageType || "";
+  if (type === "text") return (payload.text && payload.text.content || "").trim();
+  if (type === "richText") {
+    const items = (payload.content && payload.content.richText) || [];
+    return items.map((i) => i.text || "").join("").trim();
+  }
+  return "";
+}
+
+function extractDownloadCode(payload) {
+  const content = payload.content || {};
+  if (content.downloadCode) return content.downloadCode;
+  const items = content.richText || [];
+  for (const item of items) if (item.downloadCode) return item.downloadCode;
+  return null;
+}
+
+export function normalizePayload(payload) {
+  // Card button callback shapes vary by delivery mode; accept the
+  // Stream shape, the HTTP card shape and our own queued shape.
+  const cardId =
+    payload.outTrackId || payload.cardInstanceId || payload.card_instance_id || null;
+  const cardParams =
+    (payload.content && payload.content.cardPrivateData &&
+      payload.content.cardPrivateData.params) ||
+    payload.params ||
+    (payload.value && payload.value.params) ||
+    null;
+  const action =
+    (cardParams && (cardParams.action || cardParams.actionId)) ||
+    payload.actionId ||
+    payload.action ||
+    null;
+  if (cardId && action) {
+    return {
+      kind: "card_callback",
+      id: payload.msgId || `card:${cardId}:${action}`,
+      type: "card_callback",
+      sender_staff_id: payload.senderStaffId || payload.userId || payload.senderId || null,
+      conversation_id: payload.conversationId || payload.openConversationId || null,
+      conversation_type: String(payload.conversationType || "1"),
+      text: `[卡片按钮] action=${action}`,
+      card_instance_id: cardId,
+      action,
+      session_webhook: payload.sessionWebhook || null,
+      session_expires_at: payload.sessionWebhookExpiredTime || null,
+      download_code: null,
+    };
+  }
+  const type = payload.msgtype || payload.messageType || "text";
+  const downloadCode = extractDownloadCode(payload);
+  let text = extractText(payload);
+  if (!text && downloadCode) {
+    const label = { picture: "图片", audio: "语音", video: "视频", file: "文件" }[type] || "媒体";
+    text = `[${label}消息]`;
+  }
+  return {
+    kind: "message",
+    id: payload.msgId || payload.messageId || null,
+    type,
+    sender_staff_id: payload.senderStaffId || null,
+    conversation_id: payload.conversationId || null,
+    conversation_type: String(payload.conversationType || "1"),
+    text,
+    card_instance_id: null,
+    action: null,
+    session_webhook: payload.sessionWebhook || null,
+    session_expires_at: payload.sessionWebhookExpiredTime || null,
+    download_code: downloadCode,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// D1 queue
+// ---------------------------------------------------------------------------
+
+async function insertMessage(env, msg, payload) {
+  const result = await env.DB.prepare(
+    `INSERT OR IGNORE INTO messages
+       (id, msg_id, type, sender_staff_id, conversation_id, conversation_type,
+        text, payload_json, status, created_at, card_instance_id, media_ref,
+        session_webhook, session_expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+  ).bind(
+    msg.id,
+    msg.id,
+    msg.type,
+    msg.sender_staff_id,
+    msg.conversation_id,
+    msg.conversation_type,
+    msg.text,
+    JSON.stringify(payload),
+    Date.now(),
+    msg.card_instance_id,
+    msg.download_code ? `download:${msg.download_code}` : null,
+    msg.session_webhook,
+    msg.session_expires_at,
+  ).run();
+  return result.meta && result.meta.changes > 0;
+}
+
+async function storeMedia(env, msg) {
+  // Download inbound media promptly: downloadCode expires. Small files
+  // are stored as D1 blobs; larger ones keep the downloadCode marker.
+  if (!msg.download_code || !env.DB) return;
+  const data = await dingtalkPost(
+    "/v1.0/robot/messageFiles/download",
+    { downloadCode: msg.download_code, robotCode: robotCode(env) },
+    { "x-acs-dingtalk-access-token": await accessToken(env) },
+  );
+  if (!data.downloadUrl) throw new Error("messageFiles/download returned no downloadUrl");
+  const resp = await fetch(data.downloadUrl);
+  if (!resp.ok) throw new Error(`media download HTTP ${resp.status}`);
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  const contentType = resp.headers.get("content-type") || "application/octet-stream";
+  if (buf.length > MEDIA_INLINE_LIMIT) {
+    await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
+      .bind(`oversize:${msg.download_code}:${buf.length}`, msg.id).run();
+    return;
+  }
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO media (message_id, content_type, size, data, created_at) VALUES (?, ?, ?, ?, ?)",
+  ).bind(msg.id, contentType, buf.length, buf, Date.now()).run();
+  await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
+    .bind(`d1:${msg.id}`, msg.id).run();
+}
+
+async function handleCallback(request, env, ctx) {
+  if (!env.DB) return json({ error: "queue not configured" }, 503);
+  const url = new URL(request.url);
+  const raw = await request.text();
+  if (raw.length > 256 * 1024) return json({ error: "body too large" }, 413);
+  let body;
+  try {
+    body = JSON.parse(raw || "{}");
+  } catch {
+    return json({ error: "bad json" }, 400);
+  }
+
+  let payload = body;
+  let encryptedReply = null;
+  if (body.encrypt) {
+    // Encrypted event-subscription style callback.
+    const signature = url.searchParams.get("signature") || url.searchParams.get("msg_signature");
+    const timestamp = url.searchParams.get("timestamp");
+    const nonce = url.searchParams.get("nonce");
+    let plain;
+    try {
+      plain = await decryptCallback(env, signature, timestamp, nonce, body.encrypt);
+    } catch (err) {
+      console.error("callback decrypt failed:", err.message);
       return json({ error: "unauthorized" }, 401);
     }
     try {
-      const result =
-        url.pathname === "/ticket" ? await handleTicket(env) : await handleAccessToken(env);
-      return json(result);
-    } catch (err) {
-      console.error("broker error:", err.message);
-      return json({ error: "dingtalk request failed" }, 502);
+      payload = JSON.parse(plain);
+    } catch {
+      payload = { msgtype: "text", text: { content: plain } };
     }
+    encryptedReply = () =>
+      encryptCallbackReply(env, "success", timestamp, nonce);
+    if (payload.EventType === "check_url" || payload.eventType === "check_url") {
+      return json(await encryptedReply());
+    }
+  } else {
+    const ok = await verifyRobotSignature(
+      env,
+      request.headers.get("timestamp"),
+      request.headers.get("sign"),
+    );
+    if (!ok) return json({ error: "unauthorized" }, 401);
+  }
+
+  const msg = normalizePayload(payload);
+  if (!msg.id) return json({ error: "missing msgId" }, 400);
+
+  const allowed = allowedStaffIds(env);
+  if (allowed.size && msg.sender_staff_id && !allowed.has(msg.sender_staff_id)) {
+    // Not the owner: acknowledge so DingTalk does not retry, drop it.
+    return encryptedReply ? json(await encryptedReply()) : json({ ok: true, ignored: true });
+  }
+  if (String(msg.conversation_type) === "2" && payload.isInAtList === false) {
+    return encryptedReply ? json(await encryptedReply()) : json({ ok: true, ignored: true });
+  }
+
+  const inserted = await insertMessage(env, msg, payload);
+  if (inserted && ctx && ctx.waitUntil) {
+    // 🤔 ack + media download must not delay the callback response.
+    ctx.waitUntil(
+      (async () => {
+        if (msg.kind === "card_callback" && msg.card_instance_id) {
+          await clearCardButtons(env, msg.card_instance_id).catch((err) =>
+            console.error("clear buttons failed:", err.message));
+        } else {
+          await emotion(env, msg, "reply", "thinking").catch((err) =>
+            console.error("emotion ack failed:", err.message));
+        }
+        await storeMedia(env, msg).catch((err) =>
+          console.error("media store failed:", err.message));
+      })(),
+    );
+  }
+  return encryptedReply
+    ? json(await encryptedReply())
+    : json({ ok: true, queued: inserted });
+}
+
+// ---------------------------------------------------------------------------
+// Muse-side queue API
+// ---------------------------------------------------------------------------
+
+function publicRow(row) {
+  return {
+    id: row.id,
+    type: row.type,
+    sender_staff_id: row.sender_staff_id,
+    conversation_id: row.conversation_id,
+    conversation_type: row.conversation_type,
+    text: row.text,
+    card_instance_id: row.card_instance_id,
+    media_ref: row.media_ref,
+    created_at: row.created_at,
+  };
+}
+
+async function getRow(env, id) {
+  return env.DB.prepare("SELECT * FROM messages WHERE id = ?").bind(id).first();
+}
+
+async function handleClaim(env, body) {
+  const limit = Math.min(Math.max(Number(body.limit) || 10, 1), 50);
+  const now = Date.now();
+  // Reclaim expired claims (poller died mid-processing).
+  await env.DB.prepare(
+    "UPDATE messages SET status='pending', claimed_at=NULL WHERE status='claimed' AND claimed_at < ?",
+  ).bind(now - CLAIM_LEASE_MS).run();
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM messages WHERE status='pending' ORDER BY created_at ASC LIMIT ?",
+  ).bind(limit).all();
+  const claimed = [];
+  for (const row of results || []) {
+    const res = await env.DB.prepare(
+      "UPDATE messages SET status='claimed', claimed_at=? WHERE id=? AND status='pending'",
+    ).bind(now, row.id).run();
+    if (res.meta && res.meta.changes > 0) claimed.push(publicRow(row));
+  }
+  return { ok: true, messages: claimed };
+}
+
+async function finishEmotion(env, row) {
+  await emotion(env, row, "recall", "thinking").catch(() => {});
+  await emotion(env, row, "reply", "done").catch(() => {});
+}
+
+async function handleReply(env, body, ctx) {
+  const row = await getRow(env, String(body.id || ""));
+  if (!row) return json({ error: "message not found" }, 404);
+  if (row.status === "replied") return json({ error: "already replied" }, 409);
+  const text = String(body.text || "");
+  const buttons = Array.isArray(body.buttons) ? body.buttons : null;
+  let channel;
+  try {
+    if (buttons && buttons.length) {
+      // Follow-up buttons always go on a fresh card: re-arming a clicked
+      // card would make the dedupe drop the new clicks.
+      await createChoiceCard(env, row, text, buttons);
+      channel = "choice_card";
+    } else if (row.type === "card_callback" && row.card_instance_id &&
+               String(row.card_instance_id).startsWith("choice")) {
+      await updateChoiceCard(env, row.card_instance_id, text, null);
+      channel = "choice_card";
+    } else {
+      channel = await sendText(env, row, text);
+    }
+  } catch (err) {
+    await env.DB.prepare("UPDATE messages SET error=? WHERE id=?")
+      .bind(String(err.message).slice(0, 300), row.id).run().catch(() => {});
+    return json({ error: "reply failed", detail: err.message }, 502);
+  }
+  await env.DB.prepare(
+    "UPDATE messages SET status='replied', replied_at=?, error=NULL WHERE id=?",
+  ).bind(Date.now(), row.id).run();
+  if (ctx && ctx.waitUntil) ctx.waitUntil(finishEmotion(env, row));
+  else await finishEmotion(env, row);
+  return json({ ok: true, channel });
+}
+
+async function handleReplyFile(env, body) {
+  const row = await getRow(env, String(body.id || ""));
+  if (!row) return json({ error: "message not found" }, 404);
+  const filename = String(body.filename || "file");
+  const bytes = base64ToBytes(String(body.content_base64 || ""));
+  if (!bytes.length || bytes.length > 20 * 1024 * 1024) {
+    return json({ error: "file empty or over 20MB" }, 413);
+  }
+  const token = await accessToken(env);
+  const form = new FormData();
+  form.append("media", new Blob([bytes]), filename);
+  const up = await fetch(
+    `https://oapi.dingtalk.com/media/upload?access_token=${encodeURIComponent(token)}&type=file`,
+    { method: "POST", body: form },
+  );
+  const upData = await up.json().catch(() => ({}));
+  if (!upData.media_id) {
+    return json({ error: "media upload failed" }, 502);
+  }
+  const ext = filename.includes(".") ? filename.split(".").pop() : "";
+  await sendOpenApiMessage(env, row, "sampleFile", {
+    mediaId: upData.media_id,
+    fileName: filename,
+    fileType: ext,
+  });
+  return json({ ok: true, channel: "openapi_file" });
+}
+
+async function handleSend(env, body) {
+  const allowed = allowedStaffIds(env);
+  const staffId = body.staff_id || [...allowed][0] || null;
+  const row = {
+    sender_staff_id: staffId,
+    conversation_id: body.conversation_id || null,
+    conversation_type: body.conversation_id ? "2" : "1",
+    session_webhook: null,
+    session_expires_at: null,
+  };
+  const text = String(body.text || "");
+  const buttons = Array.isArray(body.buttons) ? body.buttons : null;
+  try {
+    if (buttons && buttons.length) {
+      const cardId = await createChoiceCard(env, row, text, buttons);
+      return json({ ok: true, channel: "choice_card", card_instance_id: cardId });
+    }
+    const channel = await sendText(env, row, text);
+    return json({ ok: true, channel });
+  } catch (err) {
+    return json({ error: "send failed", detail: err.message }, 502);
+  }
+}
+
+async function handleQueueApi(request, env, ctx, pathname) {
+  if (!env.DB && pathname !== "/send") {
+    return json({ error: "queue not configured" }, 503);
+  }
+  if (pathname === "/queue/status" && request.method === "GET") {
+    const { results } = await env.DB.prepare(
+      "SELECT status, COUNT(*) AS n FROM messages GROUP BY status",
+    ).all();
+    const counts = {};
+    for (const r of results || []) counts[r.status] = r.n;
+    return json({ ok: true, pending: counts.pending || 0, counts });
+  }
+  if (request.method !== "POST") return json({ error: "not found" }, 404);
+  const body = await request.json().catch(() => ({}));
+  switch (pathname) {
+    case "/queue/claim":
+      return json(await handleClaim(env, body));
+    case "/queue/release": {
+      await env.DB.prepare(
+        "UPDATE messages SET status='pending', claimed_at=NULL WHERE id=? AND status='claimed'",
+      ).bind(String(body.id || "")).run();
+      return json({ ok: true });
+    }
+    case "/queue/ack": {
+      await env.DB.prepare(
+        "UPDATE messages SET status='replied', replied_at=? WHERE id=? AND status!='replied'",
+      ).bind(Date.now(), String(body.id || "")).run();
+      return json({ ok: true });
+    }
+    case "/reply":
+      return handleReply(env, body, ctx);
+    case "/reply-file":
+      return handleReplyFile(env, body);
+    case "/send":
+      return handleSend(env, body);
+    default:
+      return json({ error: "not found" }, 404);
+  }
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+    if (pathname === "/health" && request.method === "GET") {
+      let pending = null;
+      if (env.DB) {
+        const row = await env.DB.prepare(
+          "SELECT COUNT(*) AS n FROM messages WHERE status='pending'",
+        ).first().catch(() => null);
+        pending = row ? row.n : null;
+      }
+      return json({ ok: true, queue: Boolean(env.DB), pending });
+    }
+    if (pathname === "/dingtalk/callback" && request.method === "POST") {
+      if (!env.DINGTALK_CLIENT_ID || !env.DINGTALK_CLIENT_SECRET) {
+        return json({ error: "broker not configured" }, 500);
+      }
+      try {
+        return await handleCallback(request, env, ctx);
+      } catch (err) {
+        console.error("callback error:", err.message);
+        return json({ error: "callback failed" }, 500);
+      }
+    }
+    const queuePaths = [
+      "/queue/status", "/queue/claim", "/queue/release", "/queue/ack",
+      "/reply", "/reply-file", "/send",
+    ];
+    const mediaMatch = pathname.match(/^\/media\/(.+)$/);
+    if (queuePaths.includes(pathname) || mediaMatch ||
+        ["/ticket", "/access-token"].includes(pathname)) {
+      if (!env.DINGTALK_CLIENT_ID || !env.DINGTALK_CLIENT_SECRET || !env.BROKER_TOKEN) {
+        return json({ error: "broker not configured" }, 500);
+      }
+      if (!authorized(request, env)) return json({ error: "unauthorized" }, 401);
+      try {
+        if (pathname === "/ticket") return json(await handleTicket(env));
+        if (pathname === "/access-token") return json(await handleAccessToken(env));
+        if (mediaMatch) {
+          if (!env.DB) return json({ error: "queue not configured" }, 503);
+          const row = await env.DB.prepare(
+            "SELECT content_type, data FROM media WHERE message_id = ?",
+          ).bind(decodeURIComponent(mediaMatch[1])).first();
+          if (!row) return json({ error: "media not found" }, 404);
+          return new Response(row.data, {
+            headers: { "Content-Type": row.content_type || "application/octet-stream" },
+          });
+        }
+        return await handleQueueApi(request, env, ctx, pathname);
+      } catch (err) {
+        console.error("queue api error:", err.message);
+        return json({ error: "request failed", detail: err.message }, 502);
+      }
+    }
+    return json({ error: "not found" }, 404);
   },
 };
