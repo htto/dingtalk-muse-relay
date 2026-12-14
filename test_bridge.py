@@ -47,12 +47,17 @@ class FakeSender:
         self.sent = []
         self.files = []
         self.cards_created = []
+        self.choice_cards_created = []
         self.cards_finished = []
         self.cards_streamed = []
 
     def create_ai_card(self, row):
         self.cards_created.append(row["id"])
         return "card-" + row["id"]
+
+    def create_choice_card(self, row, text, buttons=None):
+        self.choice_cards_created.append((row["id"], text, buttons))
+        return "choice-" + row["id"]
 
     def finish_ai_card(self, card_id, text, buttons=None):
         self.cards_finished.append((card_id, text, buttons))
@@ -192,10 +197,54 @@ class HttpApiTest(unittest.TestCase):
             token="relay-token",
         )
         self.assertEqual(status, 200)
-        self.assertEqual(body["channel"], "ai_card")
-        self.assertEqual(self.sender.cards_created, ["msg-1"])
-        self.assertEqual(self.sender.cards_finished[0][2][0]["action"], "confirm")
+        self.assertEqual(body["channel"], "choice_card")
+        self.assertEqual(self.sender.cards_created, [])
+        self.assertEqual(self.sender.choice_cards_created[0][0], "msg-1")
+        self.assertEqual(
+            self.sender.choice_cards_created[0][2][0]["action"], "confirm")
         self.assertEqual(self.sender.sent, [])
+
+    def test_button_reply_to_callback_uses_fresh_card(self):
+        # The clicked card is spent (repeat callbacks for it are
+        # ignored), so a follow-up question with buttons must go out as
+        # a NEW choice card, not re-arm the old one.
+        self.queue.add({
+            "id": "cb-1",
+            "sender_staff_id": "staff-pauline",
+            "conversation_id": "cid-1",
+            "conversation_type": "1",
+            "message_type": "card_callback",
+            "text": "[卡片按钮] action=confirm_docs",
+            "card_instance_id": "choice-old",
+        })
+        status, body = self._req(
+            "POST", "/reply",
+            {"id": "cb-1", "text": "再确认一次？",
+             "buttons": [{"text": "确认继续", "action": "confirm_docs_proceed"},
+                         {"text": "取消", "action": "cancel"}]},
+            token="relay-token",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["channel"], "choice_card")
+        self.assertEqual(self.sender.choice_cards_created[0][0], "cb-1")
+        self.assertEqual(self.sender.cards_finished, [])
+        # ...while a plain final reply still updates the clicked card.
+        self.queue.add({
+            "id": "cb-2",
+            "sender_staff_id": "staff-pauline",
+            "conversation_id": "cid-1",
+            "conversation_type": "1",
+            "message_type": "card_callback",
+            "text": "[卡片按钮] action=confirm",
+            "card_instance_id": "choice-old2",
+        })
+        status, body = self._req(
+            "POST", "/reply", {"id": "cb-2", "text": "好的，已处理"},
+            token="relay-token",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.sender.cards_finished,
+                         [("choice-old2", "好的，已处理", [])])
 
     def test_reply_stream_creates_card_on_demand(self):
         status, body = self._req(

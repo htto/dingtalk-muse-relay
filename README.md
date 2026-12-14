@@ -208,8 +208,9 @@ Muse 会给你一个安全填写页面，你在那里填 token。
 ## 功能（2026-12-14）
 
 - **表情确认**：收到消息在用户气泡贴 🤔思考中，回复成功后撤回并贴 👌搞定啦（`ACK_MODE=emotion`，失败不影响主流程）。
-- **AI 流式卡片**：收到消息先投放 AI 卡片占位（钉钉公共模板，`CARD_TEMPLATE_ID` 可换自有模板），`POST /reply-stream {"id","text"}` 流式更新进度，最终 `POST /reply` 定稿；卡片失败自动回退普通文本。需要应用开通 **Card.Instance.Write** 与 **Card.Streaming.Write** 权限（钉钉开发者后台 → 应用 → 权限管理 → 搜索 Card 开通 → 发布新版本），未开通时自动走文本。
-- **互动按钮**：`POST /reply` 可带 `buttons:[{"text":"确认","action":"confirm"}]`，点击经 Stream 回调入队为 `[卡片按钮] action=...` 消息；带 `url` 的按钮为跳转按钮。
+- **AI 流式卡片**：`CARD_MODE=on_demand`（默认）时普通回复走纯文字气泡，只有显式 `POST /reply-stream {"id","text"}` 流式进度或带按钮时才出卡片，避免公共模板的边框和底部 👍👎 出现在每条回复上；`CARD_MODE=always` 则每条入站消息先投放 AI 卡片占位。流式卡用钉钉公共模板（`CARD_TEMPLATE_ID` 可换自有模板），最终 `POST /reply` 定稿；卡片失败自动回退普通文本。需要应用开通 **Card.Instance.Write** 与 **Card.Streaming.Write** 权限（钉钉开发者后台 → 应用 → 权限管理 → 搜索 Card 开通 → 发布新版本），未开通时自动走文本。
+- **极简选择卡片**：带按钮的选择回复不用公共 AI 模板，而是自建的极简模板（无标题、无底部 👍👎，只留正文 + 横排按钮，确认类蓝色、取消类灰色）。在钉钉卡片搭建平台建模板时需要两个变量：`content`（Markdown 正文）和 `btns`（按钮数组的 JSON 字符串，每个按钮含 `text`/`color`/`status`/`event`，回调按钮的 event 为 `sendCardRequest` 并在 params 里带 `action`）；发布后把模板 ID 填进 `.env` 的 `CHOICE_CARD_TEMPLATE_ID`（见 `.env.example`）。不填则用代码里的默认模板 ID，那是原作者组织的模板，在你自己的组织里可能用不了，建议换成自己的。
+- **互动按钮**：`POST /reply` 可带 `buttons:[{"text":"确认","action":"confirm"}]`，点击经 Stream 回调入队为 `[卡片按钮] action=...` 消息；带 `url` 的按钮为跳转按钮。一张卡的按钮只认第一次点击：点后按钮立即消失，连点或再点另一个按钮都会被忽略。若回复一条按钮回调时又带了新按钮（追问确认），桥会新发一张选择卡而不是复用已点击的旧卡，否则新按钮的点击会被当成重复点击忽略。
 - **入站媒体**：图片/语音/视频/文件自动下载到 `inbox-media/`，队列文本给出路径与处理提示（语音由 agent 转文字）。
 - **主动私聊/群聊**：`POST /send {"text":...}` 默认发给 allowlist 第一位用户，可指定 `staff_id`/`conversation_id` 与 `buttons`；群聊只处理 @机器人 的消息，发送者 allowlist 仍生效。
 - **自愈**：Stream 断开进程不死，标记 `needs_ticket`/`needs_access_token` 等待 broker_helper 投递新票据/token。

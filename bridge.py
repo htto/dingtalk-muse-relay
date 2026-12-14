@@ -1089,7 +1089,15 @@ def make_handler(
                     and hasattr(sender, "finish_ai_card"):
                 try:
                     card_id = row.get("card_instance_id")
-                    if not card_id and buttons and \
+                    # A card that already produced a callback is spent:
+                    # its buttons were a single choice, and repeat
+                    # callbacks for that card are ignored. If this reply
+                    # asks a NEW question with buttons, deliver a fresh
+                    # choice card (new card id) instead of re-arming the
+                    # spent card, or the new buttons' clicks would be
+                    # dropped as repeats and never queue.
+                    spent = row.get("message_type") == "card_callback"
+                    if buttons and (not card_id or spent) and \
                             hasattr(sender, "create_choice_card"):
                         card_id = sender.create_choice_card(row, text, buttons)
                         queue.set_card(msg_id, card_id)
