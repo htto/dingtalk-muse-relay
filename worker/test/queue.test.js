@@ -271,3 +271,42 @@ test("queue api requires bearer", async () => {
     new Request("https://x/queue/claim", { method: "POST", body: "{}" }), env, ctx);
   assert.equal(resp.status, 401);
 });
+
+test("callback address-validation probes", async () => {
+  const env = makeEnv();
+  // GET probe (console checks the URL is reachable).
+  let resp = await worker.fetch(
+    new Request("https://x/dingtalk/callback"), env, ctx);
+  assert.equal(resp.status, 200);
+  assert.equal(await resp.text(), "success");
+
+  // POST empty body probe, no signature.
+  resp = await worker.fetch(new Request("https://x/dingtalk/callback", {
+    method: "POST", body: "",
+  }), env, ctx);
+  assert.equal(resp.status, 200);
+  assert.equal(await resp.text(), "success");
+
+  // POST plaintext check_url, no msgId, no signature.
+  for (const body of [{ EventType: "check_url" }, { eventType: "check_url" }]) {
+    resp = await worker.fetch(new Request("https://x/dingtalk/callback", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }), env, ctx);
+    assert.equal(resp.status, 200);
+    assert.equal(await resp.text(), "success");
+  }
+  assert.equal(env.DB.messages.size, 0);
+
+  // Real message without a valid signature is still rejected, even if it
+  // also carries a check_url marker.
+  resp = await worker.fetch(new Request("https://x/dingtalk/callback", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      EventType: "check_url", msgId: "m9", msgtype: "text",
+      text: { content: "hi" }, senderStaffId: "staff-owner",
+    }),
+  }), env, ctx);
+  assert.equal(resp.status, 401);
+  assert.equal(env.DB.messages.size, 0);
+});

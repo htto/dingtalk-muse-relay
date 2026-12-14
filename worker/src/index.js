@@ -4,7 +4,8 @@
 //   1. Ticket broker (legacy Stream bridge fallback):
 //        POST /ticket, POST /access-token   (Bearer BROKER_TOKEN)
 //   2. Webhook queue (new main path, no long connection on the VM):
-//        POST /dingtalk/callback  DingTalk robot HTTP callback -> D1 queue
+//        GET|POST /dingtalk/callback  DingTalk robot HTTP callback -> D1 queue
+//                        (GET / check_url probe = address validation)
 //        GET  /queue/status       (Bearer) pending counts
 //        POST /queue/claim        (Bearer) claim pending messages
 //        POST /queue/release      (Bearer) return a claimed message
@@ -569,9 +570,21 @@ async function storeMedia(env, msg) {
 }
 
 async function handleCallback(request, env, ctx) {
-  if (!env.DB) return json({ error: "queue not configured" }, 503);
   const url = new URL(request.url);
   const raw = await request.text();
+  // Address-validation probe from the DingTalk console: empty body, or a
+  // plaintext check_url event with no msgId. Answer success without
+  // queueing. Real messages (with msgId/msgtype/card data) still go
+  // through signature verification below.
+  if (!raw.trim()) return new Response("success", { status: 200 });
+  let probe = null;
+  try { probe = JSON.parse(raw); } catch { /* handled below */ }
+  if (probe && !probe.encrypt && !probe.msgId && !probe.msgtype &&
+      !probe.outTrackId &&
+      (probe.EventType === "check_url" || probe.eventType === "check_url")) {
+    return new Response("success", { status: 200 });
+  }
+  if (!env.DB) return json({ error: "queue not configured" }, 503);
   if (raw.length > 256 * 1024) return json({ error: "body too large" }, 413);
   let body;
   try {
@@ -832,6 +845,10 @@ export default {
         pending = row ? row.n : null;
       }
       return json({ ok: true, queue: Boolean(env.DB), pending });
+    }
+    if (pathname === "/dingtalk/callback" && request.method === "GET") {
+      // DingTalk console address validation probes the URL with GET.
+      return new Response("success", { status: 200 });
     }
     if (pathname === "/dingtalk/callback" && request.method === "POST") {
       if (!env.DINGTALK_CLIENT_ID || !env.DINGTALK_CLIENT_SECRET) {
