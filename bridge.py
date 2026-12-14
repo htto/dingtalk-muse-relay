@@ -140,7 +140,17 @@ class Config:
         # AI streaming card (DingTalk public template by default). Needs
         # Card.Instance.Write + Card.Streaming.Write permissions; any card
         # failure falls back to plain text replies.
+        # CARD_MODE: on_demand (default; plain text bubble for normal
+        # replies, card only for buttons / explicit streaming, so the
+        # template's border and thumbs up/down footer don't show on every
+        # message), always (card placeholder on every inbound message),
+        # or off.
         self.card_enabled = _bool_env("CARD_ENABLED", True)
+        self.card_mode = os.environ.get("CARD_MODE", "on_demand").strip().lower()
+        if self.card_mode not in {"on_demand", "always", "off"}:
+            self.card_mode = "on_demand"
+        if not self.card_enabled:
+            self.card_mode = "off"
         self.card_template_id = os.environ.get(
             "CARD_TEMPLATE_ID", "382e4302-551d-4880-bf29-a30acfab2e71.schema"
         ).strip()
@@ -320,6 +330,22 @@ class Queue:
                 out.append(item)
             return out
 
+    def has_card_callback(self, card_instance_id: str | None) -> bool:
+        """True if a button click for this card was already queued.
+
+        A card's buttons are a single choice: repeat clicks (or clicking
+        the other button afterwards) must not queue a second action.
+        """
+        if not card_instance_id:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM messages WHERE message_type='card_callback' "
+                "AND card_instance_id=? LIMIT 1",
+                (card_instance_id,),
+            ).fetchone()
+            return row is not None
+
     def set_card(self, msg_id: str, card_instance_id: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
@@ -398,6 +424,9 @@ class DingTalkSender:
         self._token: str | None = None
         self._token_expires_at = 0.0
         self._lock = threading.Lock()
+        # Last text shown on a button card, so a click can re-render the
+        # same card without buttons instead of blanking the question.
+        self._card_texts: dict[str, str] = {}
 
     # -- session webhook (preferred, no extra permission needed) ---------- #
     def _send_session_webhook(self, row: dict, text: str) -> dict:
@@ -613,8 +642,27 @@ class DingTalkSender:
             raise RuntimeError("card streaming error %s: %s"
                                % (resp.get("code"), str(resp.get("message"))[:200]))
 
+    def clear_card_buttons(self, card_instance_id: str) -> None:
+        """Re-render a button card without buttons (first click wins).
+
+        Keeps the original card text when known and appends a received
+        note; the agent's final reply overwrites the card afterwards.
+        """
+        base = self._card_texts.get(card_instance_id, "").strip()
+        text = (base + "\n\n" if base else "") + "已收到你的选择，处理中…"
+        resp = _post_json(
+            "https://api.dingtalk.com/v1.0/card/instances",
+            {"outTrackId": card_instance_id,
+             "cardData": {"cardParamMap": self._card_data(text, 3, None)}},
+            headers=self._card_headers(), timeout=15, method="PUT")
+        if isinstance(resp, dict) and resp.get("code"):
+            raise RuntimeError("card button-clear error %s: %s"
+                               % (resp.get("code"), str(resp.get("message"))[:200]))
+
     def finish_ai_card(self, card_instance_id: str, text: str,
                        buttons: list | None = None) -> None:
+        if buttons:
+            self._card_texts[card_instance_id] = text
         self.stream_ai_card(card_instance_id, text, finished=True)
         resp = _post_json(
             "https://api.dingtalk.com/v1.0/card/instances",
@@ -631,7 +679,7 @@ class DingTalkSender:
         row = {"sender_staff_id": staff_id, "conversation_id": conversation_id,
                "conversation_type": "2" if conversation_id else "1",
                "robot_code": self.config.robot_code}
-        if buttons and self.config.card_enabled:
+        if buttons and self.config.card_mode != "off":
             try:
                 card_id = self.create_ai_card(row)
                 self.finish_ai_card(card_id, text, buttons)
@@ -928,7 +976,18 @@ def make_handler(
                 if row is None:
                     return self._send(404, {"error": "unknown message id"})
                 if not row.get("card_instance_id"):
-                    return self._send(409, {"error": "no AI card for this message"})
+                    # on_demand mode: the card is created only now that
+                    # streaming progress was explicitly requested.
+                    if config.card_mode == "off" \
+                            or not hasattr(sender, "create_ai_card"):
+                        return self._send(409, {"error": "AI card disabled"})
+                    try:
+                        card_id = sender.create_ai_card(row)
+                    except Exception as exc:
+                        return self._send(
+                            502, {"error": "card create failed: %s" % exc})
+                    queue.set_card(msg_id, card_id)
+                    row["card_instance_id"] = card_id
                 try:
                     sender.stream_ai_card(row["card_instance_id"],
                                           str(body.get("text") or ""))
@@ -949,10 +1008,18 @@ def make_handler(
             buttons = sender.normalize_buttons(body.get("buttons")) \
                 if hasattr(sender, "normalize_buttons") else []
             channel = None
-            if config.card_enabled and row.get("card_instance_id") \
+            # Card only when one already exists (streaming / always mode /
+            # button callback) or buttons were requested; otherwise this
+            # is a plain text bubble with no template border/footer.
+            if config.card_mode != "off" \
+                    and (row.get("card_instance_id") or buttons) \
                     and hasattr(sender, "finish_ai_card"):
                 try:
-                    sender.finish_ai_card(row["card_instance_id"], text, buttons)
+                    card_id = row.get("card_instance_id")
+                    if not card_id:
+                        card_id = sender.create_ai_card(row)
+                        queue.set_card(msg_id, card_id)
+                    sender.finish_ai_card(card_id, text, buttons)
                     channel = "ai_card"
                 except Exception as exc:
                     logger.warning("AI card finish failed, falling back to text: %s", exc)
@@ -1078,7 +1145,7 @@ def run_stream(
                     "queued message %s from %s (conversation_type=%s)",
                     row["id"], row.get("sender_nick"), row.get("conversation_type"),
                 )
-                if config.card_enabled:
+                if config.card_mode == "always":
                     try:
                         card_id = sender.create_ai_card(row)
                         queue.set_card(row["id"], card_id)
@@ -1156,6 +1223,10 @@ def run_stream(
             if config.allowed_staff_ids and msg.user_id not in config.allowed_staff_ids:
                 logger.info("ignored card callback from non-allowlisted user")
                 return AckMessage.STATUS_OK, {}
+            if queue.has_card_callback(msg.card_instance_id):
+                logger.info("ignored repeat card callback action=%s card=%s",
+                            action, msg.card_instance_id)
+                return AckMessage.STATUS_OK, {}
             row = {
                 "id": uuid.uuid4().hex,
                 "sender_staff_id": msg.user_id,
@@ -1174,6 +1245,17 @@ def run_stream(
             }
             if queue.add(row):
                 logger.info("queued card callback action=%s", action)
+                # Remove the buttons right away so the choice visibly
+                # registers; repeat clicks are ignored above regardless.
+                if msg.card_instance_id and hasattr(sender, "clear_card_buttons"):
+                    def _clear(card_id=msg.card_instance_id):
+                        try:
+                            sender.clear_card_buttons(card_id)
+                            logger.info("card buttons cleared card=%s", card_id)
+                        except Exception as exc:
+                            logger.warning("card button-clear failed: %s", exc)
+                    threading.Thread(target=_clear, daemon=True,
+                                     name="card-clear").start()
             return AckMessage.STATUS_OK, {}
 
     client.register_callback_handler(

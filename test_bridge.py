@@ -41,9 +41,24 @@ def fake_incoming(**overrides):
 
 
 class FakeSender:
+    normalize_buttons = staticmethod(bridge.DingTalkSender.normalize_buttons)
+
     def __init__(self):
         self.sent = []
         self.files = []
+        self.cards_created = []
+        self.cards_finished = []
+        self.cards_streamed = []
+
+    def create_ai_card(self, row):
+        self.cards_created.append(row["id"])
+        return "card-" + row["id"]
+
+    def finish_ai_card(self, card_id, text, buttons=None):
+        self.cards_finished.append((card_id, text, buttons))
+
+    def stream_ai_card(self, card_id, text, finished=False):
+        self.cards_streamed.append((card_id, text))
 
     def send_reply(self, row, text):
         self.sent.append((row["id"], text))
@@ -156,6 +171,40 @@ class HttpApiTest(unittest.TestCase):
         self.assertEqual(status, 409)
         status, body = self._req("GET", "/pending")
         self.assertEqual(body["pending"], 0)
+
+    def test_plain_reply_creates_no_card(self):
+        # on_demand default: no template border / thumbs footer on
+        # ordinary replies.
+        self.assertEqual(self.config.card_mode, "on_demand")
+        status, body = self._req(
+            "POST", "/reply", {"id": "msg-1", "text": "纯文字"}, token="relay-token"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["channel"], "session_webhook")
+        self.assertEqual(self.sender.cards_created, [])
+        self.assertEqual(self.sender.cards_finished, [])
+
+    def test_button_reply_creates_card_on_demand(self):
+        status, body = self._req(
+            "POST", "/reply",
+            {"id": "msg-1", "text": "确认吗？",
+             "buttons": [{"text": "确认", "action": "confirm"}]},
+            token="relay-token",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(body["channel"], "ai_card")
+        self.assertEqual(self.sender.cards_created, ["msg-1"])
+        self.assertEqual(self.sender.cards_finished[0][2][0]["action"], "confirm")
+        self.assertEqual(self.sender.sent, [])
+
+    def test_reply_stream_creates_card_on_demand(self):
+        status, body = self._req(
+            "POST", "/reply-stream", {"id": "msg-1", "text": "处理中…"},
+            token="relay-token",
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.sender.cards_created, ["msg-1"])
+        self.assertEqual(self.sender.cards_streamed, [("card-msg-1", "处理中…")])
 
     def test_reply_file_flow_and_path_guard(self):
         self.config.file_root = self.tmp.name
