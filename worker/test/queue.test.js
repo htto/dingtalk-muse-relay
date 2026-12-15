@@ -265,6 +265,63 @@ test("card callback first click wins", async () => {
   assert.equal(env.DB.messages.size, 1);
 });
 
+test("unsigned HTTP card callback accepted only for known card + owner", async () => {
+  const env = makeEnv();
+  mockFetch((url) => {
+    if (url.includes("accessToken")) return { accessToken: "at-1", expireIn: 7200 };
+    return {};
+  });
+  env.DB.cards.set("choiceknown", { card_instance_id: "choiceknown", text: "选" });
+  const click = (outTrackId, userId) => worker.fetch(
+    new Request("https://x/dingtalk/callback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        outTrackId, userId,
+        content: JSON.stringify({
+          cardPrivateData: { params: { action: "confirm" } },
+        }),
+      }),
+    }), env, ctx);
+  // Known card, allowlisted user, content as JSON string: queued.
+  let resp = await click("choiceknown", "staff-owner");
+  assert.equal(resp.status, 200);
+  assert.equal((await resp.json()).queued, true);
+  // Unknown card id: rejected.
+  resp = await click("choiceunknown", "staff-owner");
+  assert.equal(resp.status, 401);
+  // Known card but stranger: rejected.
+  resp = await click("choiceknown", "staff-other");
+  assert.equal(resp.status, 401);
+});
+
+test("choice card registers callback route and sends routeKey", async () => {
+  const env = makeEnv();
+  env.CARD_CALLBACK_URL = "https://example.test/dingtalk/callback";
+  const calls = mockFetch((url) => {
+    if (url.includes("accessToken")) return { accessToken: "at-1", expireIn: 7200 };
+    return { result: {}, success: true };
+  });
+  const auth = { Authorization: "Bearer broker-token-test", "Content-Type": "application/json" };
+  const resp = await worker.fetch(new Request("https://x/send", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({
+      text: "选一个",
+      buttons: [{ text: "确认", action: "confirm" }],
+    }),
+  }), env, ctx);
+  assert.equal(resp.status, 200);
+  const register = calls.find((c) => String(c.url).includes("/card/callbacks/register"));
+  assert.ok(register, "callback route registered");
+  const regBody = JSON.parse(register.init.body);
+  assert.equal(regBody.callbackRouteKey, "muse-choice-card");
+  assert.equal(regBody.callbackUrl, "https://example.test/dingtalk/callback");
+  const create = calls.find((c) => String(c.url).includes("createAndDeliver"));
+  const createBody = JSON.parse(create.init.body);
+  assert.equal(createBody.callbackType, "HTTP");
+  assert.equal(createBody.callbackRouteKey, "muse-choice-card");
+});
+
 test("queue api requires bearer", async () => {
   const env = makeEnv();
   const resp = await worker.fetch(

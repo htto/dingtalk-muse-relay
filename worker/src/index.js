@@ -29,6 +29,16 @@
 //   ALLOWED_STAFF_IDS       comma-separated staff ids allowed to talk
 //   CHOICE_CARD_TEMPLATE_ID minimal choice-card template id
 //   CARD_CALLBACK_TYPE      "HTTP" (default) or "STREAM"
+//   CARD_CALLBACK_ROUTE_KEY route key for HTTP card callbacks
+//                           (default "muse-choice-card")
+//   CARD_CALLBACK_URL       public URL DingTalk posts card clicks to;
+//                           when set, the Worker (re)registers
+//                           routeKey -> URL via
+//                           POST /v1.0/card/callbacks/register before
+//                           creating a card. Without a registered
+//                           routeKey, HTTP card clicks go nowhere:
+//                           callbackType=HTTP alone is not enough.
+//   CARD_CALLBACK_API_SECRET optional apiSecret sent at registration
 //   CALLBACK_TOKEN, CALLBACK_AES_KEY
 //                           only for encrypted event-subscription style
 //                           callbacks; the robot HTTP callback itself is
@@ -38,6 +48,7 @@ const DINGTALK_API = "https://api.dingtalk.com";
 const CHATBOT_TOPIC = "/v1.0/im/bot/messages/get";
 const CARD_CALLBACK_TOPIC = "/v1.0/card/instances/callback";
 const DEFAULT_CHOICE_TEMPLATE = "0c6a1fd5-6c6b-47b5-b578-080212174c3f.schema";
+const DEFAULT_CARD_CALLBACK_ROUTE_KEY = "muse-choice-card";
 const SESSION_WEBHOOK_HOSTS = new Set([
   "oapi.dingtalk.com",
   "api.dingtalk.com",
@@ -50,6 +61,7 @@ const EMOTIONS = {
 };
 
 let cachedAccessToken = null; // { value, expiresAtMs } per isolate, best effort
+let cardCallbackRegisteredFor = null; // routeKey@url registered this isolate
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -280,16 +292,51 @@ export function choiceCardData(text, buttons = null) {
   return { content: String(text || ""), btns: JSON.stringify(btns) };
 }
 
+export function cardCallbackRouteKey(env) {
+  return env.CARD_CALLBACK_ROUTE_KEY || DEFAULT_CARD_CALLBACK_ROUTE_KEY;
+}
+
+// HTTP card clicks are routed by callbackRouteKey, which must first be
+// registered against a public callback URL
+// (POST /v1.0/card/callbacks/register, Card.Instance.Write). A card
+// created with callbackType=HTTP but no callbackRouteKey displays
+// fine, yet its button clicks are delivered nowhere.
+async function ensureCardCallbackRegistered(env) {
+  const url = env.CARD_CALLBACK_URL || "";
+  if (!url) return; // route may already be registered out of band
+  const routeKey = cardCallbackRouteKey(env);
+  const cacheKey = routeKey + "@" + url;
+  if (cardCallbackRegisteredFor === cacheKey) return;
+  const payload = {
+    callbackRouteKey: routeKey,
+    callbackUrl: url,
+    forceUpdate: true,
+  };
+  if (env.CARD_CALLBACK_API_SECRET) payload.apiSecret = env.CARD_CALLBACK_API_SECRET;
+  await dingtalkPost("/v1.0/card/callbacks/register", payload, {
+    "x-acs-dingtalk-access-token": await accessToken(env),
+  });
+  cardCallbackRegisteredFor = cacheKey;
+}
+
 async function createChoiceCard(env, row, text, buttons) {
   const outTrackId = "choice" + crypto.randomUUID().replaceAll("-", "");
+  const callbackType = env.CARD_CALLBACK_TYPE || "HTTP";
+  if (callbackType === "HTTP") {
+    // Registration failure must not block sending the card; the click
+    // may still route via a previously registered routeKey.
+    await ensureCardCallbackRegistered(env).catch((err) =>
+      console.error("card callback register failed:", err.message));
+  }
   const body = {
     cardTemplateId: env.CHOICE_CARD_TEMPLATE_ID || DEFAULT_CHOICE_TEMPLATE,
     outTrackId,
     cardData: { cardParamMap: choiceCardData(text, buttons) },
-    callbackType: env.CARD_CALLBACK_TYPE || "HTTP",
+    callbackType,
     imGroupOpenSpaceModel: { supportForward: true },
     imRobotOpenSpaceModel: { supportForward: true },
   };
+  if (callbackType === "HTTP") body.callbackRouteKey = cardCallbackRouteKey(env);
   if (String(row.conversation_type) === "2" && row.conversation_id) {
     body.openSpaceId = "dtv1.card//IM_GROUP." + row.conversation_id;
     body.imGroupOpenDeliverModel = { robotCode: robotCode(env) };
@@ -462,16 +509,29 @@ function extractDownloadCode(payload) {
 export function normalizePayload(payload) {
   // Card button callback shapes vary by delivery mode; accept the
   // Stream shape, the HTTP card shape and our own queued shape.
+  // `content` may arrive as a JSON string (Stream SDK shape).
+  let content = payload.content;
+  if (typeof content === "string") {
+    try { content = JSON.parse(content); } catch { content = {}; }
+  }
+  if (!content || typeof content !== "object") content = {};
+  const privateData = content.cardPrivateData || {};
   const cardId =
     payload.outTrackId || payload.cardInstanceId || payload.card_instance_id || null;
   const cardParams =
-    (payload.content && payload.content.cardPrivateData &&
-      payload.content.cardPrivateData.params) ||
+    privateData.params ||
+    content.params ||
     payload.params ||
     (payload.value && payload.value.params) ||
     null;
+  let actionIds = privateData.actionIds || privateData.actionIdList ||
+    content.actionIds || content.actionIdList || [];
+  if (typeof actionIds === "string") actionIds = [actionIds];
   const action =
     (cardParams && (cardParams.action || cardParams.actionId)) ||
+    actionIds[0] ||
+    content.action ||
+    content.actionId ||
     payload.actionId ||
     payload.action ||
     null;
@@ -481,7 +541,8 @@ export function normalizePayload(payload) {
       id: payload.msgId || `card:${cardId}:${action}`,
       type: "card_callback",
       sender_staff_id: payload.senderStaffId || payload.userId || payload.senderId || null,
-      conversation_id: payload.conversationId || payload.openConversationId || null,
+      conversation_id: payload.conversationId || payload.openConversationId ||
+        payload.spaceId || null,
       conversation_type: String(payload.conversationType || "1"),
       text: `[卡片按钮] action=${action}`,
       card_instance_id: cardId,
@@ -617,19 +678,35 @@ async function handleCallback(request, env, ctx) {
     if (payload.EventType === "check_url" || payload.eventType === "check_url") {
       return json(await encryptedReply());
     }
-  } else {
-    const ok = await verifyRobotSignature(
-      env,
-      request.headers.get("timestamp"),
-      request.headers.get("sign"),
-    );
-    if (!ok) return json({ error: "unauthorized" }, 401);
   }
 
   const msg = normalizePayload(payload);
   if (!msg.id) return json({ error: "missing msgId" }, 400);
 
   const allowed = allowedStaffIds(env);
+  if (!encryptedReply) {
+    const ok = await verifyRobotSignature(
+      env,
+      request.headers.get("timestamp"),
+      request.headers.get("sign"),
+    );
+    if (!ok) {
+      // HTTP card callbacks may not carry the robot timestamp/sign
+      // headers (their source check is the registration apiSecret).
+      // Accept a click only for a card this Worker created (unguessable
+      // UUID outTrackId, recorded in `cards`) from an allowlisted user;
+      // first-click dedupe in D1 bounds the impact to that one choice.
+      let knownCard = false;
+      if (msg.kind === "card_callback" && msg.card_instance_id &&
+          allowed.size && allowed.has(msg.sender_staff_id)) {
+        const row = await env.DB.prepare(
+          "SELECT card_instance_id FROM cards WHERE card_instance_id = ?",
+        ).bind(msg.card_instance_id).first().catch(() => null);
+        knownCard = Boolean(row);
+      }
+      if (!knownCard) return json({ error: "unauthorized" }, 401);
+    }
+  }
   if (allowed.size && msg.sender_staff_id && !allowed.has(msg.sender_staff_id)) {
     // Not the owner: acknowledge so DingTalk does not retry, drop it.
     return encryptedReply ? json(await encryptedReply()) : json({ ok: true, ignored: true });

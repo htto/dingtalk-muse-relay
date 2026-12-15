@@ -256,8 +256,15 @@ v2 把接收端搬到 Cloudflare Worker：消息先落 D1 队列，Muse 侧随�
 6. **切换接收模式（最后一步，切换前先停旧桥避免双收）**：钉钉开发者
    后台 → 应用 → 机器人 → 消息接收模式改为 **HTTP 回调**，消息接收
    地址填 `https://<worker>.workers.dev/dingtalk/callback`，保存并
-   发布新版本。卡片按钮回调走同一地址（Worker 建卡时
-   `callbackType=HTTP`，可用 `CARD_CALLBACK_TYPE` 覆盖）。
+   发布新版本。卡片按钮回调走同一地址，但光设
+   `callbackType=HTTP` 不够：必须先调
+   `POST /v1.0/card/callbacks/register` 把 `callbackRouteKey`
+   注册到回调 URL，建卡时再带上该 `callbackRouteKey`，点击才会
+   被投递。Worker 已自动处理：给它加变量
+   `CARD_CALLBACK_URL=https://<你的域名>/dingtalk/callback`
+   （可选 `CARD_CALLBACK_ROUTE_KEY`，默认 `muse-choice-card`），
+   建卡前会（重新）注册路由；也可用有 accessToken 的脚本手动
+   注册一次。`CARD_CALLBACK_TYPE` 可覆盖为 `STREAM` 走旧长连接。
 7. Muse 侧改用 `queue_poller.py` 轮询 `/queue/status`/`claim`，
    处理后 `reply`（可带极简卡片 `buttons`）/`ack`/`release`；
    入站媒体用 `media` 子命令下载到本地再读。
@@ -293,5 +300,12 @@ v2 把接收端搬到 Cloudflare Worker：消息先落 D1 队列，Muse 侧随�
 Muse 侧 hook 每 10 秒轮询 Worker `/health` 的 pending，`queue_poller.py`
 领取/回复（poller 走 workers.dev 地址，token 经 connector surrogate）。
 旧 Stream 桥已停，代码保留作回滚（后台改回 Stream + 发布 + 恢复旧 hook）。
-已知问题：极简卡片按钮点击回调尚未入队（卡片可发可显示），疑需在钉钉
-后台另配事件订阅 HTTP 回调；修复前选择题用文字编号。
+已知问题（2026-12-15 已定位）：极简卡片按钮点击回调未入队，根因不是
+事件订阅，而是建卡时没带 `callbackRouteKey`、也从未注册卡片回调路由
+（`callbackType=HTTP` 本身不投递点击）。已修复 Worker（建卡带
+routeKey + 自动注册 + 已知卡片/白名单用户的点击放行），并已用
+accessToken 手动注册 `muse-choice-card` →
+`https://dingtalk.xzz.kdns.fr/dingtalk/callback` 成功；待部署新版
+Worker 后发一张测试卡点击验证，验证前选择题仍可用文字编号兜底。
+老大 2026-12-15 指示：若 HTTP 基础通信出现问题，应尝试改用 Stream
+联系她（回滚路径见上）。

@@ -17,6 +17,8 @@ workers_dev = true
 # ALLOWED_STAFF_IDS = "<your-staff-id>"
 # CHOICE_CARD_TEMPLATE_ID = "<your-template-id>.schema"
 # CARD_CALLBACK_TYPE = "HTTP"
+# CARD_CALLBACK_URL = "https://<your-domain>/dingtalk/callback"
+# CARD_CALLBACK_ROUTE_KEY = "muse-choice-card"
 
 # Secrets are NOT stored here. Set them with:
 #   npx wrangler secret put DINGTALK_CLIENT_ID
