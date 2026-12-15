@@ -284,3 +284,14 @@ v2 把接收端搬到 Cloudflare Worker：消息先落 D1 队列，Muse 侧随�
 | `POST /send` `{"text","buttons"?,"staff_id"?,"conversation_id"?}` | 主动私聊/群聊 |
 | `GET /media/<message-id>` | 下载入站媒体（D1 blob，超 1.5MB 只存 downloadCode 标记） |
 | `POST /ticket` / `POST /access-token` | 旧 Stream 桥回退用，保留 |
+
+### v2 上线状态（2026-12-15）
+
+已切换到 HTTP 回调 + D1 队列为生产路径：机器人消息接收地址为 Worker 的
+自定义域名 `/dingtalk/callback`（钉钉校验器连不上 `*.workers.dev`，需自有
+域名绑 Worker 自定义域名；Netlify/Vercel/Deno 转发为备选，见 `relay*/`）。
+Muse 侧 hook 每 10 秒轮询 Worker `/health` 的 pending，`queue_poller.py`
+领取/回复（poller 走 workers.dev 地址，token 经 connector surrogate）。
+旧 Stream 桥已停，代码保留作回滚（后台改回 Stream + 发布 + 恢复旧 hook）。
+已知问题：极简卡片按钮点击回调尚未入队（卡片可发可显示），疑需在钉钉
+后台另配事件订阅 HTTP 回调；修复前选择题用文字编号。
