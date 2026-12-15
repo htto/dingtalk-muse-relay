@@ -10,6 +10,9 @@ Usage (run by Muse / hook / watchdog, not as a daemon):
   python3 queue_poller.py claim   --broker-url https://<worker>.workers.dev [--limit 10]
   python3 queue_poller.py reply   --broker-url ... --id <msg-id> --text "..."
                                   [--buttons '[{"text":"确认","action":"confirm"}]']
+  python3 queue_poller.py reply-file --broker-url ... --id <msg-id> --file <path>
+                                  (workspace file, <=20MB; does not mark replied,
+                                   follow with a text reply)
   python3 queue_poller.py release --broker-url ... --id <msg-id>
   python3 queue_poller.py ack     --broker-url ... --id <msg-id>
   python3 queue_poller.py send    --broker-url ... --text "..." [--buttons ...]
@@ -23,7 +26,9 @@ request to the Worker host (same pattern as broker_helper.py).
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
 import sys
 import urllib.parse
 import urllib.request
@@ -68,7 +73,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "command",
-        choices=["status", "claim", "reply", "release", "ack", "send", "media"],
+        choices=["status", "claim", "reply", "reply-file", "release", "ack", "send", "media"],
     )
     parser.add_argument("--broker-url", required=True)
     parser.add_argument("--credential", default="custom.dingtalk-broker")
@@ -77,6 +82,7 @@ def main() -> int:
     parser.add_argument("--buttons", help="JSON list of {text, action|url}")
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--out")
+    parser.add_argument("--file", help="local file path for reply-file")
     args = parser.parse_args()
 
     buttons = json.loads(args.buttons) if args.buttons else None
@@ -90,6 +96,25 @@ def main() -> int:
         if buttons:
             payload["buttons"] = buttons
         result = call(args.broker_url, "/reply", args.credential, payload)
+    elif args.command == "reply-file":
+        # Same guards as the old bridge: workspace-confined, size cap,
+        # extension allowlist so config/secret files can never be sent.
+        root = os.path.realpath(os.path.expanduser("~/workspace"))
+        path = os.path.realpath(os.path.expanduser(args.file or ""))
+        ext = path.rsplit(".", 1)[-1].lower() if "." in os.path.basename(path) else ""
+        allowed = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip",
+                   "rar", "txt", "md", "csv", "json", "png", "jpg", "jpeg", "gif"}
+        if not path.startswith(root + os.sep) or ext not in allowed:
+            raise SystemExit("reply-file: file must be under ~/workspace with an allowed extension")
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if not data or len(data) > 20 * 1024 * 1024:
+            raise SystemExit("reply-file: file empty or over 20MB")
+        result = call(args.broker_url, "/reply-file", args.credential, {
+            "id": args.id,
+            "filename": os.path.basename(path),
+            "content_base64": base64.b64encode(data).decode("ascii"),
+        })
     elif args.command == "release":
         result = call(args.broker_url, "/queue/release", args.credential,
                       {"id": args.id})

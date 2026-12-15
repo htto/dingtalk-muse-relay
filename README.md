@@ -267,7 +267,10 @@ v2 把接收端搬到 Cloudflare Worker：消息先落 D1 队列，Muse 侧随�
    注册一次。`CARD_CALLBACK_TYPE` 可覆盖为 `STREAM` 走旧长连接。
 7. Muse 侧改用 `queue_poller.py` 轮询 `/queue/status`/`claim`，
    处理后 `reply`（可带极简卡片 `buttons`）/`ack`/`release`；
-   入站媒体用 `media` 子命令下载到本地再读。
+   出站文件用 `reply-file --id <msg-id> --file <path>` 直接发到钉钉
+   消息里（限 `~/workspace` 内、≤20MB、常见文档/图片类型，不标记
+   已回复，后面再跟一条文本 `reply`）；入站媒体用 `media` 子命令
+   下载到本地再读。
 
 ### 切换与回滚
 
