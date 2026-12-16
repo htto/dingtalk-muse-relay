@@ -958,7 +958,13 @@ export default {
             "SELECT content_type, data FROM media WHERE message_id = ?",
           ).bind(decodeURIComponent(mediaMatch[1])).first();
           if (!row) return json({ error: "media not found" }, 404);
-          return new Response(row.data, {
+          // D1 returns BLOB columns as a plain array of numbers, not an
+          // ArrayBuffer; passing that array to Response yields an empty
+          // body, so convert back to bytes first.
+          const bytes = Array.isArray(row.data)
+            ? new Uint8Array(row.data)
+            : row.data;
+          return new Response(bytes, {
             headers: { "Content-Type": row.content_type || "application/octet-stream" },
           });
         }

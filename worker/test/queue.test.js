@@ -367,3 +367,20 @@ test("callback address-validation probes", async () => {
   assert.equal(resp.status, 401);
   assert.equal(env.DB.messages.size, 0);
 });
+
+test("media download converts D1 blob array back to bytes", async () => {
+  const env = makeEnv();
+  // D1 reads BLOB columns back as a plain number[], not an ArrayBuffer.
+  env.DB.media.set("m-pic", {
+    message_id: "m-pic", content_type: "image/jpeg", size: 4,
+    data: [0xff, 0xd8, 0xff, 0xe0],
+  });
+  const resp = await worker.fetch(new Request("https://x/media/m-pic", {
+    headers: { Authorization: `Bearer ${env.BROKER_TOKEN}` },
+  }), env, ctx);
+  assert.equal(resp.status, 200);
+  assert.equal(resp.headers.get("Content-Type"), "image/jpeg");
+  assert.deepEqual(
+    [...new Uint8Array(await resp.arrayBuffer())],
+    [0xff, 0xd8, 0xff, 0xe0]);
+});
