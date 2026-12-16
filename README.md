@@ -182,15 +182,22 @@ inline keyboard，点后按钮清除、第一次点击生效，追问发新按�
    - `TELEGRAM_WEBHOOK_SECRET`：自己生成一串长随机字符；
    - `TELEGRAM_ALLOWED_CHAT_IDS`：允许入队的 chat_id，逗号分隔。
      未配置时所有 Telegram 消息一律拒绝入队（安全默认）。
-4. 部署 Worker 后注册 webhook（在自己终端跑，token 不要发给任何人；
-   `secret_token` 填上一步的 `TELEGRAM_WEBHOOK_SECRET`）：
+4. 部署 Worker 后注册 webhook：token 和 secret 都在 Worker Secret 里，
+   不用任何人把它们拿出来——调 Worker 的自助端点（Bearer
+   `BROKER_TOKEN` 鉴权），由 Worker 自己调 Telegram `setWebhook`：
 
    ```bash
-   curl "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
-     -d "url=https://<worker>.workers.dev/telegram/callback" \
-     -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>" \
-     -d 'allowed_updates=["message","callback_query"]'
+   python3 queue_poller.py telegram-setup \
+     --broker-url https://<worker>.workers.dev
+   python3 queue_poller.py telegram-webhook-info \
+     --broker-url https://<worker>.workers.dev
    ```
+
+   `telegram-setup` 默认把 webhook 注册为
+   `<broker-url>/telegram/callback`，`--webhook-url` 可指定其它
+   https 地址；响应不回显 token/secret。手动 curl 调
+   `api.telegram.org/bot<token>/setWebhook` 也行，但 token 要经手，
+   不推荐。
 
    Worker 逐请求校验 `X-Telegram-Bot-Api-Secret-Token` 头，不符返回 401。
 5. 获取自己的 chat_id：先把 bot 加好友发一条消息，此时 allowlist
@@ -215,6 +222,8 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 |---|---|
 | `GET/POST /dingtalk/callback` | 钉钉回调入口（签名校验；GET/check_url 为地址校验探针） |
 | `POST /telegram/callback` | Telegram webhook 入口（secret_token 头校验 + chat_id allowlist） |
+| `POST /telegram/setup` `{"url"?}` | Worker 用自己的 Secret 调 setWebhook（Bearer 鉴权，不回显 token/secret） |
+| `GET /telegram/webhook-info` | getWebhookInfo（Bearer 鉴权） |
 | `GET /health` | `{"ok":true,"queue":true,"pending":n}`，无鉴权，只报计数 |
 | `GET /queue/status` | pending 及各状态计数 |
 | `POST /queue/claim` `{"limit":10}` | 领取 pending（10 分钟未回复自动回队列） |
@@ -225,7 +234,8 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 | `GET /media/<message-id>` | 下载入站媒体（超 1.5MB 的只存 downloadCode 标记） |
 
 `queue_poller.py` 子命令与上表一一对应：
-`status` / `claim` / `reply` / `reply-file` / `release` / `ack` / `send` / `media`，
+`status` / `claim` / `reply` / `reply-file` / `release` / `ack` / `send` / `media` /
+`telegram-setup` / `telegram-webhook-info`，
 均需 `--broker-url https://<worker>.workers.dev`。
 
 ## 安全边界

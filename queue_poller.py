@@ -21,6 +21,11 @@ Usage (run by Muse / hook / watchdog, not as a daemon):
                                    carries each message's channel, and
                                    reply/reply-file route by it automatically)
   python3 queue_poller.py media   --broker-url ... --id <msg-id> --out <path>
+  python3 queue_poller.py telegram-setup --broker-url ...
+                                  [--webhook-url https://<worker>/telegram/callback]
+                                  (Worker calls setWebhook from its own
+                                   Secrets; token/secret never leave it)
+  python3 queue_poller.py telegram-webhook-info --broker-url ...
 
 The BROKER_TOKEN never appears here: requests carry a connector
 surrogate that Muse swaps for the real token on the approved HTTPS
@@ -77,7 +82,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "command",
-        choices=["status", "claim", "reply", "reply-file", "release", "ack", "send", "media"],
+        choices=["status", "claim", "reply", "reply-file", "release", "ack", "send", "media",
+                 "telegram-setup", "telegram-webhook-info"],
     )
     parser.add_argument("--broker-url", required=True)
     parser.add_argument("--credential", default="custom.dingtalk-broker")
@@ -91,6 +97,8 @@ def main() -> int:
                         default="dingtalk", help="channel for send")
     parser.add_argument("--chat-id", help="telegram chat id for send "
                         "(default: first TELEGRAM_ALLOWED_CHAT_IDS entry)")
+    parser.add_argument("--webhook-url", help="telegram-setup webhook url "
+                        "(default: <broker-url>/telegram/callback)")
     args = parser.parse_args()
 
     buttons = json.loads(args.buttons) if args.buttons else None
@@ -136,6 +144,14 @@ def main() -> int:
         if buttons:
             payload["buttons"] = buttons
         result = call(args.broker_url, "/send", args.credential, payload)
+    elif args.command == "telegram-setup":
+        payload = {}
+        if args.webhook_url:
+            payload["url"] = args.webhook_url
+        result = call(args.broker_url, "/telegram/setup", args.credential, payload)
+    elif args.command == "telegram-webhook-info":
+        result = call(args.broker_url, "/telegram/webhook-info",
+                      args.credential, method="GET")
     elif args.command == "media":
         result = download_media(args.broker_url, args.id, args.credential, args.out)
     print(json.dumps(result, ensure_ascii=False))

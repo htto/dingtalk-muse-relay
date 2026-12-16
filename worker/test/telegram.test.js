@@ -309,3 +309,81 @@ test("proactive send routes by channel", async () => {
   const send = calls.find((c) => c.url.includes("/sendMessage"));
   assert.equal(JSON.parse(send.init.body).chat_id, "424242");
 });
+
+test("telegram setup: auth, setWebhook params, no secret echo", async () => {
+  const env = makeEnv();
+  const calls = mockFetch();
+  // No Bearer -> 401, Telegram never called.
+  let resp = await worker.fetch(new Request("https://x/telegram/setup", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  }), env, ctx);
+  assert.equal(resp.status, 401);
+  assert.equal(calls.length, 0);
+
+  // Default url derives from request origin.
+  resp = await worker.fetch(new Request(
+    "https://dingtalk-ticket-broker.example.workers.dev/telegram/setup", {
+      method: "POST", headers: auth, body: "{}",
+    }), env, ctx);
+  assert.equal(resp.status, 200);
+  const body = await resp.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.url,
+    "https://dingtalk-ticket-broker.example.workers.dev/telegram/callback");
+  const call = calls.find((c) => c.url.includes("/setWebhook"));
+  const payload = JSON.parse(call.init.body);
+  assert.equal(payload.url, body.url);
+  assert.equal(payload.secret_token, "webhook-secret-test");
+  assert.deepEqual(payload.allowed_updates, ["message", "callback_query"]);
+  assert.ok(!JSON.stringify(body).includes("webhook-secret-test"));
+  assert.ok(!JSON.stringify(body).includes("test-bot-token"));
+
+  // Explicit url wins; non-https rejected.
+  resp = await worker.fetch(new Request("https://x/telegram/setup", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({ url: "http://example.test/telegram/callback" }),
+  }), env, ctx);
+  assert.equal(resp.status, 400);
+
+  // Missing secret -> 503, no Telegram call.
+  const env2 = makeEnv();
+  delete env2.TELEGRAM_WEBHOOK_SECRET;
+  const before = calls.length;
+  resp = await worker.fetch(new Request("https://x/telegram/setup", {
+    method: "POST", headers: auth, body: "{}",
+  }), env2, ctx);
+  assert.equal(resp.status, 503);
+  assert.equal(calls.length, before);
+});
+
+test("telegram webhook-info: auth, strips secret_token", async () => {
+  const env = makeEnv();
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    ok: true,
+    result: {
+      url: "https://example.test/telegram/callback",
+      pending_update_count: 0,
+      secret_token: "webhook-secret-test",
+    },
+  }), { status: 200, headers: { "Content-Type": "application/json" } });
+
+  let resp = await worker.fetch(
+    new Request("https://x/telegram/webhook-info"), env, ctx);
+  assert.equal(resp.status, 401);
+
+  resp = await worker.fetch(new Request("https://x/telegram/webhook-info", {
+    headers: { Authorization: "Bearer broker-token-test" },
+  }), env, ctx);
+  assert.equal(resp.status, 200);
+  const body = await resp.json();
+  assert.equal(body.info.url, "https://example.test/telegram/callback");
+  assert.ok(!("secret_token" in body.info));
+  assert.ok(!JSON.stringify(body).includes("webhook-secret-test"));
+
+  const env2 = makeEnv();
+  delete env2.TELEGRAM_BOT_TOKEN;
+  resp = await worker.fetch(new Request("https://x/telegram/webhook-info", {
+    headers: { Authorization: "Bearer broker-token-test" },
+  }), env2, ctx);
+  assert.equal(resp.status, 503);
+});

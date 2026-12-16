@@ -8,6 +8,8 @@
 //                        (GET / check_url probe = address validation)
 //        POST /telegram/callback  Telegram Bot webhook -> same D1 queue
 //                        (messages.channel = 'dingtalk' | 'telegram')
+//        POST /telegram/setup     (Bearer) setWebhook from Worker Secrets
+//        GET  /telegram/webhook-info (Bearer) getWebhookInfo
 //        GET  /queue/status       (Bearer) pending counts
 //        POST /queue/claim        (Bearer) claim pending messages
 //        POST /queue/release      (Bearer) return a claimed message
@@ -688,6 +690,43 @@ async function telegramApi(env, method, payload) {
   return data.result;
 }
 
+// Self-service webhook registration: bot token + webhook secret stay in
+// Worker Secrets, so nobody has to paste them into chat or a curl command
+// just to call setWebhook. Auth is the usual Bearer BROKER_TOKEN (checked
+// by the router before dispatch). Responses never echo token/secret.
+async function handleTelegramSetup(request, env) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_WEBHOOK_SECRET) {
+    return json({ error: "telegram not configured" }, 503);
+  }
+  const body = await request.json().catch(() => ({}));
+  const url = String(body.url ||
+    new URL("/telegram/callback", request.url).toString());
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return json({ error: "invalid webhook url" }, 400);
+  }
+  if (parsed.protocol !== "https:") {
+    return json({ error: "webhook url must be https" }, 400);
+  }
+  const result = await telegramApi(env, "setWebhook", {
+    url,
+    secret_token: env.TELEGRAM_WEBHOOK_SECRET,
+    allowed_updates: ["message", "callback_query"],
+  });
+  return json({ ok: true, url, result });
+}
+
+async function handleTelegramWebhookInfo(env) {
+  if (!env.TELEGRAM_BOT_TOKEN) {
+    return json({ error: "telegram not configured" }, 503);
+  }
+  const info = await telegramApi(env, "getWebhookInfo", {});
+  const { secret_token, ...safe } = info || {};
+  return json({ ok: true, info: safe });
+}
+
 export function telegramInlineKeyboard(buttons) {
   const rows = (buttons || []).slice(0, 8).map((btn) => {
     const text = String(btn.text || btn.action || btn.id || "");
@@ -1222,6 +1261,7 @@ export default {
     const queuePaths = [
       "/queue/status", "/queue/claim", "/queue/release", "/queue/ack",
       "/reply", "/reply-file", "/send",
+      "/telegram/setup", "/telegram/webhook-info",
     ];
     const mediaMatch = pathname.match(/^\/media\/(.+)$/);
     if (queuePaths.includes(pathname) || mediaMatch ||
@@ -1237,6 +1277,12 @@ export default {
           }
           if (pathname === "/ticket") return json(await handleTicket(env));
           return json(await handleAccessToken(env));
+        }
+        if (pathname === "/telegram/setup" && request.method === "POST") {
+          return await handleTelegramSetup(request, env);
+        }
+        if (pathname === "/telegram/webhook-info" && request.method === "GET") {
+          return await handleTelegramWebhookInfo(env);
         }
         if (mediaMatch) {
           if (!env.DB) return json({ error: "queue not configured" }, 503);

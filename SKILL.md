@@ -164,13 +164,15 @@ channel 自动路由。比钉钉省：不用企业权限、不用自有域名
    and Secrets，或 `wrangler secret put`）：`TELEGRAM_BOT_TOKEN`、
    `TELEGRAM_WEBHOOK_SECRET`（自生成长随机串）、
    `TELEGRAM_ALLOWED_CHAT_IDS`（先可留空/不填，此时全部拒绝入队）。
-4. 注册 webhook（人类在自己终端跑，token 不外发）：
+4. 注册 webhook：不要让人类把 token 发聊天或自己 curl。部署后
+   agent 调 Worker 自助端点（Bearer `BROKER_TOKEN`），Worker 用自己
+   的 Secret 调 `setWebhook`，token/secret 不离开 Worker：
 
    ```bash
-   curl "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
-     -d "url=https://<worker>.workers.dev/telegram/callback" \
-     -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>" \
-     -d 'allowed_updates=["message","callback_query"]'
+   python3 queue_poller.py telegram-setup \
+     --broker-url https://<worker>.workers.dev
+   python3 queue_poller.py telegram-webhook-info \
+     --broker-url https://<worker>.workers.dev
    ```
 
 5. 获取 chat_id：人类给 bot 发一条消息 → Worker 日志打印
