@@ -24,6 +24,10 @@ workers_dev = true
 #   npx wrangler secret put DINGTALK_CLIENT_ID
 #   npx wrangler secret put DINGTALK_CLIENT_SECRET
 #   npx wrangler secret put BROKER_TOKEN
+# Telegram (optional): TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET,
+# TELEGRAM_ALLOWED_CHAT_IDS (all Secrets; see README Telegram section).
+# Existing D1 databases must run worker/migrations/001-add-channel.sql
+# BEFORE deploying code that writes messages.channel.
 # or in the Cloudflare dashboard: Worker -> Settings -> Variables and Secrets.
 # ALLOWED_STAFF_IDS may also be set as a Secret if you prefer not to
 # expose the staff id in plain vars. CALLBACK_TOKEN / CALLBACK_AES_KEY

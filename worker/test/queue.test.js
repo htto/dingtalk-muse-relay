@@ -25,13 +25,13 @@ class FakeD1 {
         const a = this.args;
         if (sql.startsWith("INSERT OR IGNORE INTO messages")) {
           const [id, msgId, type, staff, conv, convType, text, payload,
-            created, cardId, mediaRef, webhook, expires] = a;
+            created, cardId, mediaRef, webhook, expires, channel] = a;
           const dupeCard = type === "card_callback" && cardId &&
             [...db.messages.values()].some(
               (m) => m.type === "card_callback" && m.card_instance_id === cardId);
           if (db.messages.has(id) || dupeCard) return { meta: { changes: 0 } };
           db.messages.set(id, {
-            id, msg_id: msgId, type, sender_staff_id: staff,
+            id, msg_id: msgId, channel, type, sender_staff_id: staff,
             conversation_id: conv, conversation_type: convType, text,
             payload_json: payload, status: "pending", created_at: created,
             claimed_at: null, replied_at: null, error: null,

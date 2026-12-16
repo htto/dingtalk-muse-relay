@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Muse-side poller for the Cloudflare Worker + D1 DingTalk queue.
+"""Muse-side poller for the Cloudflare Worker + D1 queue (DingTalk + Telegram).
 
 Replaces the Stream bridge's local queue: messages are stored in D1 by
 the Worker the moment DingTalk delivers them, so this poller can die,
@@ -16,6 +16,10 @@ Usage (run by Muse / hook / watchdog, not as a daemon):
   python3 queue_poller.py release --broker-url ... --id <msg-id>
   python3 queue_poller.py ack     --broker-url ... --id <msg-id>
   python3 queue_poller.py send    --broker-url ... --text "..." [--buttons ...]
+                                  [--channel telegram [--chat-id <id>]]
+                                  (default channel: dingtalk; claim output
+                                   carries each message's channel, and
+                                   reply/reply-file route by it automatically)
   python3 queue_poller.py media   --broker-url ... --id <msg-id> --out <path>
 
 The BROKER_TOKEN never appears here: requests carry a connector
@@ -83,6 +87,10 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--out")
     parser.add_argument("--file", help="local file path for reply-file")
+    parser.add_argument("--channel", choices=["dingtalk", "telegram"],
+                        default="dingtalk", help="channel for send")
+    parser.add_argument("--chat-id", help="telegram chat id for send "
+                        "(default: first TELEGRAM_ALLOWED_CHAT_IDS entry)")
     args = parser.parse_args()
 
     buttons = json.loads(args.buttons) if args.buttons else None
@@ -122,7 +130,9 @@ def main() -> int:
         result = call(args.broker_url, "/queue/ack", args.credential,
                       {"id": args.id})
     elif args.command == "send":
-        payload = {"text": args.text}
+        payload = {"text": args.text, "channel": args.channel}
+        if args.chat_id:
+            payload["chat_id"] = args.chat_id
         if buttons:
             payload["buttons"] = buttons
         result = call(args.broker_url, "/send", args.credential, payload)

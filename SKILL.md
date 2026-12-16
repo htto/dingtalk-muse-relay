@@ -149,6 +149,43 @@ description: 把钉钉机器人消息转发给一个 AI agent（Muse 或其它 a
 
 完成标准：文字往返、按钮回调、主动 DM 三条都通；`/health` pending 回到 0。
 
+## 阶段 9：Telegram 接入（可选，与钉钉共用队列）
+
+同一套路，Worker 多一个 `/telegram/callback` 入口，消息进同一 D1
+队列（`channel='telegram'`），阶段 7 的轮询调度不变，回复按
+channel 自动路由。比钉钉省：不用企业权限、不用自有域名
+（workers.dev 即可）、按钮是原生 inline keyboard、不用卡片模板。
+
+1. 人类在 Telegram 找 @BotFather → `/newbot` 建 bot。token 只由
+   人类粘贴进 Worker Secret，agent 不查看、不经聊天传递。
+2. 已有 D1 先跑迁移再部署新代码（顺序不能反）：
+   `worker/migrations/001-add-channel.sql`（新装跳过）。
+3. Worker 加三个 Secret（dashboard：Worker → Settings → Variables
+   and Secrets，或 `wrangler secret put`）：`TELEGRAM_BOT_TOKEN`、
+   `TELEGRAM_WEBHOOK_SECRET`（自生成长随机串）、
+   `TELEGRAM_ALLOWED_CHAT_IDS`（先可留空/不填，此时全部拒绝入队）。
+4. 注册 webhook（人类在自己终端跑，token 不外发）：
+
+   ```bash
+   curl "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
+     -d "url=https://<worker>.workers.dev/telegram/callback" \
+     -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>" \
+     -d 'allowed_updates=["message","callback_query"]'
+   ```
+
+5. 获取 chat_id：人类给 bot 发一条消息 → Worker 日志打印
+   `telegram ignored chat_id=<id>`（只记 id 不记内容）→ 填入
+   `TELEGRAM_ALLOWED_CHAT_IDS` 重新部署。
+6. 群聊：默认隐私模式只收 @bot/回复/命令；收全部需 BotFather
+   `/setprivacy` 关闭，并把群 chat_id（负数）加入 allowlist。
+
+验证：人类发一条消息 → 🤔 → agent 回复 → 👌；发带按钮回复，
+人类点一次 → 点击入队、按钮消失、agent 回复。主动发：
+`queue_poller.py send --channel telegram --text "..."`。
+没反应先查：三个 Secret 齐全？chat_id 在 allowlist？
+setWebhook 的 secret_token 与 Worker Secret 一致？
+`getWebhookInfo` 的 last_error_message 说了什么？
+
 ## 失败与回滚
 
 | 现象 | 处理 |

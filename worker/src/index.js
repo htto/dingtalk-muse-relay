@@ -6,6 +6,8 @@
 //   2. Webhook queue (new main path, no long connection on the VM):
 //        GET|POST /dingtalk/callback  DingTalk robot HTTP callback -> D1 queue
 //                        (GET / check_url probe = address validation)
+//        POST /telegram/callback  Telegram Bot webhook -> same D1 queue
+//                        (messages.channel = 'dingtalk' | 'telegram')
 //        GET  /queue/status       (Bearer) pending counts
 //        POST /queue/claim        (Bearer) claim pending messages
 //        POST /queue/release      (Bearer) return a claimed message
@@ -43,6 +45,14 @@
 //                           only for encrypted event-subscription style
 //                           callbacks; the robot HTTP callback itself is
 //                           plain JSON signed with the Client Secret.
+// Telegram (optional, all Secrets; unset = /telegram/callback disabled):
+//   TELEGRAM_BOT_TOKEN      BotFather token, only in Worker Secrets
+//   TELEGRAM_WEBHOOK_SECRET random string, also passed as secret_token
+//                           to setWebhook; verified per request via the
+//                           X-Telegram-Bot-Api-Secret-Token header
+//   TELEGRAM_ALLOWED_CHAT_IDS
+//                           comma-separated chat ids allowed to enqueue;
+//                           unset/empty rejects every Telegram update
 
 const DINGTALK_API = "https://api.dingtalk.com";
 const CHATBOT_TOPIC = "/v1.0/im/bot/messages/get";
@@ -537,6 +547,7 @@ export function normalizePayload(payload) {
     null;
   if (cardId && action) {
     return {
+      channel: "dingtalk",
       kind: "card_callback",
       id: payload.msgId || `card:${cardId}:${action}`,
       type: "card_callback",
@@ -560,6 +571,7 @@ export function normalizePayload(payload) {
     text = `[${label}消息]`;
   }
   return {
+    channel: "dingtalk",
     kind: "message",
     id: payload.msgId || payload.messageId || null,
     type,
@@ -576,6 +588,198 @@ export function normalizePayload(payload) {
 }
 
 // ---------------------------------------------------------------------------
+// Telegram Bot webhook (same D1 queue, channel='telegram')
+// ---------------------------------------------------------------------------
+
+const TELEGRAM_API = "https://api.telegram.org";
+
+export function allowedTelegramChatIds(env) {
+  return new Set(
+    String(env.TELEGRAM_ALLOWED_CHAT_IDS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
+export function normalizeTelegramUpdate(update) {
+  const cb = update && update.callback_query;
+  if (cb) {
+    const chat = (cb.message && cb.message.chat) || {};
+    const action = String(cb.data || "");
+    return {
+      channel: "telegram",
+      kind: "card_callback",
+      id: `tg:cb:${cb.id}`,
+      type: "card_callback",
+      sender_staff_id: cb.from ? String(cb.from.id) : null,
+      conversation_id: chat.id != null ? String(chat.id) : null,
+      conversation_type: String(chat.type || "private"),
+      text: `[按钮] action=${action}`,
+      // First click wins per button message (unique index on
+      // card_instance_id for card_callback rows); follow-up buttons go
+      // on a fresh message, exactly like DingTalk fresh cards.
+      card_instance_id: cb.message
+        ? `tg:${chat.id}:${cb.message.message_id}`
+        : null,
+      action,
+      session_webhook: null,
+      session_expires_at: null,
+      download_code: null,
+      media_ref: null,
+      telegram_callback_query_id: String(cb.id),
+    };
+  }
+  const m = (update && update.message) || null;
+  if (!m || !m.chat) return null;
+  let type = "text";
+  let fileId = null;
+  if (Array.isArray(m.photo) && m.photo.length) {
+    type = "picture";
+    fileId = m.photo[m.photo.length - 1].file_id; // largest size last
+  } else if (m.document) {
+    type = "file";
+    fileId = m.document.file_id;
+  } else if (m.voice) {
+    type = "audio";
+    fileId = m.voice.file_id;
+  } else if (m.audio) {
+    type = "audio";
+    fileId = m.audio.file_id;
+  } else if (m.video) {
+    type = "video";
+    fileId = m.video.file_id;
+  }
+  let text = String(m.text || m.caption || "").trim();
+  if (!text && fileId) {
+    const label = { picture: "图片", audio: "语音", video: "视频", file: "文件" }[type] || "媒体";
+    text = `[${label}消息]`;
+  }
+  return {
+    channel: "telegram",
+    kind: "message",
+    id: `tg:${m.chat.id}:${m.message_id}`,
+    type,
+    sender_staff_id: m.from ? String(m.from.id) : null,
+    conversation_id: String(m.chat.id),
+    conversation_type: String(m.chat.type || "private"),
+    text,
+    card_instance_id: null,
+    action: null,
+    session_webhook: null,
+    session_expires_at: null,
+    download_code: fileId,
+    media_ref: fileId ? `tgfile:${fileId}` : null,
+  };
+}
+
+async function telegramApi(env, method, payload) {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new Error("telegram not configured");
+  const resp = await fetch(`${TELEGRAM_API}/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.ok === false) {
+    // Never echo the request URL (it contains the bot token).
+    throw new Error(`telegram ${method} HTTP ${resp.status} ${data.description || ""}`.trim());
+  }
+  return data.result;
+}
+
+export function telegramInlineKeyboard(buttons) {
+  const rows = (buttons || []).slice(0, 8).map((btn) => {
+    const text = String(btn.text || btn.action || btn.id || "");
+    if (btn.url) return [{ text, url: String(btn.url) }];
+    // callback_data is capped at 64 bytes by Telegram.
+    const data = String(btn.action || btn.id || text).slice(0, 64);
+    return [{ text, callback_data: data }];
+  });
+  return rows.length ? { inline_keyboard: rows } : undefined;
+}
+
+async function telegramReaction(env, chatId, messageId, emoji) {
+  await telegramApi(env, "setMessageReaction", {
+    chat_id: chatId,
+    message_id: Number(messageId),
+    reaction: [{ type: "emoji", emoji }],
+  });
+}
+
+async function sendTelegramText(env, chatId, text, buttons = null) {
+  let last = null;
+  const parts = chunks(text, 4000);
+  for (let i = 0; i < parts.length; i++) {
+    const payload = { chat_id: chatId, text: parts[i] };
+    if (buttons && buttons.length && i === parts.length - 1) {
+      payload.reply_markup = telegramInlineKeyboard(buttons);
+    }
+    last = await telegramApi(env, "sendMessage", payload);
+  }
+  return last;
+}
+
+async function handleTelegramCallback(request, env, ctx) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_WEBHOOK_SECRET) {
+    return json({ error: "telegram not configured" }, 503);
+  }
+  const secret = request.headers.get("x-telegram-bot-api-secret-token") || "";
+  if (!tokenMatches(secret, env.TELEGRAM_WEBHOOK_SECRET)) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  if (!env.DB) return json({ error: "queue not configured" }, 503);
+  const raw = await request.text();
+  if (raw.length > 256 * 1024) return json({ error: "body too large" }, 413);
+  let update;
+  try {
+    update = JSON.parse(raw || "{}");
+  } catch {
+    return json({ error: "bad json" }, 400);
+  }
+  const msg = normalizeTelegramUpdate(update);
+  if (!msg) return json({ ok: true, ignored: true });
+  const allowed = allowedTelegramChatIds(env);
+  if (!allowed.has(String(msg.conversation_id))) {
+    // Unconfigured allowlist rejects everything. Log only the chat id
+    // (never content) so the owner can read their own id from Worker
+    // logs during setup and fill TELEGRAM_ALLOWED_CHAT_IDS.
+    console.log(`telegram ignored chat_id=${msg.conversation_id}`);
+    return json({ ok: true, ignored: true });
+  }
+  const inserted = await insertMessage(env, msg, update);
+  if (inserted && ctx && ctx.waitUntil) {
+    ctx.waitUntil(
+      (async () => {
+        if (msg.kind === "card_callback") {
+          if (msg.telegram_callback_query_id) {
+            await telegramApi(env, "answerCallbackQuery", {
+              callback_query_id: msg.telegram_callback_query_id,
+            }).catch((err) => console.error("answerCallbackQuery failed:", err.message));
+          }
+          // Clear buttons immediately; first click already won in D1.
+          const parts = String(msg.card_instance_id || "").split(":");
+          if (parts.length === 3) {
+            await telegramApi(env, "editMessageReplyMarkup", {
+              chat_id: parts[1],
+              message_id: Number(parts[2]),
+              reply_markup: { inline_keyboard: [] },
+            }).catch((err) => console.error("clear telegram buttons failed:", err.message));
+          }
+        } else {
+          const messageId = String(msg.id).split(":")[2];
+          await telegramReaction(env, msg.conversation_id, messageId, "🤔")
+            .catch((err) => console.error("telegram reaction failed:", err.message));
+        }
+        await storeMedia(env, msg).catch((err) =>
+          console.error("media store failed:", err.message));
+      })(),
+    );
+  }
+  return json({ ok: true, queued: inserted });
+}
+
+// ---------------------------------------------------------------------------
 // D1 queue
 // ---------------------------------------------------------------------------
 
@@ -584,8 +788,8 @@ async function insertMessage(env, msg, payload) {
     `INSERT OR IGNORE INTO messages
        (id, msg_id, type, sender_staff_id, conversation_id, conversation_type,
         text, payload_json, status, created_at, card_instance_id, media_ref,
-        session_webhook, session_expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)`,
+        session_webhook, session_expires_at, channel)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)`,
   ).bind(
     msg.id,
     msg.id,
@@ -597,9 +801,11 @@ async function insertMessage(env, msg, payload) {
     JSON.stringify(payload),
     Date.now(),
     msg.card_instance_id,
-    msg.download_code ? `download:${msg.download_code}` : null,
+    msg.media_ref ||
+      (msg.download_code ? `download:${msg.download_code}` : null),
     msg.session_webhook,
     msg.session_expires_at,
+    msg.channel || "dingtalk",
   ).run();
   return result.meta && result.meta.changes > 0;
 }
@@ -608,13 +814,21 @@ async function storeMedia(env, msg) {
   // Download inbound media promptly: downloadCode expires. Small files
   // are stored as D1 blobs; larger ones keep the downloadCode marker.
   if (!msg.download_code || !env.DB) return;
-  const data = await dingtalkPost(
-    "/v1.0/robot/messageFiles/download",
-    { downloadCode: msg.download_code, robotCode: robotCode(env) },
-    { "x-acs-dingtalk-access-token": await accessToken(env) },
-  );
-  if (!data.downloadUrl) throw new Error("messageFiles/download returned no downloadUrl");
-  const resp = await fetch(data.downloadUrl);
+  let downloadUrl;
+  if (msg.channel === "telegram") {
+    const file = await telegramApi(env, "getFile", { file_id: msg.download_code });
+    if (!file || !file.file_path) throw new Error("telegram getFile returned no file_path");
+    downloadUrl = `${TELEGRAM_API}/file/bot${env.TELEGRAM_BOT_TOKEN}/${file.file_path}`;
+  } else {
+    const data = await dingtalkPost(
+      "/v1.0/robot/messageFiles/download",
+      { downloadCode: msg.download_code, robotCode: robotCode(env) },
+      { "x-acs-dingtalk-access-token": await accessToken(env) },
+    );
+    if (!data.downloadUrl) throw new Error("messageFiles/download returned no downloadUrl");
+    downloadUrl = data.downloadUrl;
+  }
+  const resp = await fetch(downloadUrl);
   if (!resp.ok) throw new Error(`media download HTTP ${resp.status}`);
   const buf = new Uint8Array(await resp.arrayBuffer());
   const contentType = resp.headers.get("content-type") || "application/octet-stream";
@@ -744,6 +958,7 @@ async function handleCallback(request, env, ctx) {
 function publicRow(row) {
   return {
     id: row.id,
+    channel: row.channel || "dingtalk",
     type: row.type,
     sender_staff_id: row.sender_staff_id,
     conversation_id: row.conversation_id,
@@ -780,6 +995,13 @@ async function handleClaim(env, body) {
 }
 
 async function finishEmotion(env, row) {
+  if ((row.channel || "dingtalk") === "telegram") {
+    const messageId = String(row.id || "").split(":")[2];
+    if (messageId && row.conversation_id) {
+      await telegramReaction(env, row.conversation_id, messageId, "👌").catch(() => {});
+    }
+    return;
+  }
   await emotion(env, row, "recall", "thinking").catch(() => {});
   await emotion(env, row, "reply", "done").catch(() => {});
 }
@@ -792,7 +1014,23 @@ async function handleReply(env, body, ctx) {
   const buttons = Array.isArray(body.buttons) ? body.buttons : null;
   let channel;
   try {
-    if (buttons && buttons.length) {
+    if ((row.channel || "dingtalk") === "telegram") {
+      if (row.type === "card_callback" && row.card_instance_id) {
+        // Buttons were already cleared on click; clear again best-effort
+        // in case that edit failed, then answer with a fresh message
+        // (fresh inline keyboard when follow-up buttons are given).
+        const parts = String(row.card_instance_id).split(":");
+        if (parts.length === 3) {
+          await telegramApi(env, "editMessageReplyMarkup", {
+            chat_id: parts[1],
+            message_id: Number(parts[2]),
+            reply_markup: { inline_keyboard: [] },
+          }).catch(() => {});
+        }
+      }
+      await sendTelegramText(env, row.conversation_id, text, buttons);
+      channel = buttons && buttons.length ? "telegram_buttons" : "telegram";
+    } else if (buttons && buttons.length) {
       // Follow-up buttons always go on a fresh card: re-arming a clicked
       // card would make the dedupe drop the new clicks.
       await createChoiceCard(env, row, text, buttons);
@@ -825,6 +1063,21 @@ async function handleReplyFile(env, body) {
   if (!bytes.length || bytes.length > 20 * 1024 * 1024) {
     return json({ error: "file empty or over 20MB" }, 413);
   }
+  if ((row.channel || "dingtalk") === "telegram") {
+    if (!env.TELEGRAM_BOT_TOKEN) return json({ error: "telegram not configured" }, 503);
+    const tgForm = new FormData();
+    tgForm.append("chat_id", String(row.conversation_id));
+    tgForm.append("document", new Blob([bytes]), filename);
+    const tgResp = await fetch(
+      `${TELEGRAM_API}/bot${env.TELEGRAM_BOT_TOKEN}/sendDocument`,
+      { method: "POST", body: tgForm },
+    );
+    const tgData = await tgResp.json().catch(() => ({}));
+    if (!tgResp.ok || tgData.ok === false) {
+      return json({ error: "telegram sendDocument failed" }, 502);
+    }
+    return json({ ok: true, channel: "telegram_file" });
+  }
   const token = await accessToken(env);
   const form = new FormData();
   form.append("media", new Blob([bytes]), filename);
@@ -846,6 +1099,21 @@ async function handleReplyFile(env, body) {
 }
 
 async function handleSend(env, body) {
+  if (body.channel === "telegram") {
+    const chatId = body.chat_id ||
+      [...allowedTelegramChatIds(env)][0] || null;
+    if (!chatId) return json({ error: "no telegram chat_id configured" }, 503);
+    try {
+      const buttons = Array.isArray(body.buttons) ? body.buttons : null;
+      await sendTelegramText(env, chatId, String(body.text || ""), buttons);
+      return json({
+        ok: true,
+        channel: buttons && buttons.length ? "telegram_buttons" : "telegram",
+      });
+    } catch (err) {
+      return json({ error: "send failed", detail: err.message }, 502);
+    }
+  }
   const allowed = allowedStaffIds(env);
   const staffId = body.staff_id || [...allowed][0] || null;
   const row = {
@@ -921,7 +1189,20 @@ export default {
         ).first().catch(() => null);
         pending = row ? row.n : null;
       }
-      return json({ ok: true, queue: Boolean(env.DB), pending });
+      return json({
+        ok: true,
+        queue: Boolean(env.DB),
+        pending,
+        telegram: Boolean(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_WEBHOOK_SECRET),
+      });
+    }
+    if (pathname === "/telegram/callback" && request.method === "POST") {
+      try {
+        return await handleTelegramCallback(request, env, ctx);
+      } catch (err) {
+        console.error("telegram callback error:", err.message);
+        return json({ error: "callback failed" }, 500);
+      }
     }
     if (pathname === "/dingtalk/callback" && request.method === "GET") {
       // DingTalk console address validation probes the URL with GET.
@@ -945,13 +1226,18 @@ export default {
     const mediaMatch = pathname.match(/^\/media\/(.+)$/);
     if (queuePaths.includes(pathname) || mediaMatch ||
         ["/ticket", "/access-token"].includes(pathname)) {
-      if (!env.DINGTALK_CLIENT_ID || !env.DINGTALK_CLIENT_SECRET || !env.BROKER_TOKEN) {
+      if (!env.BROKER_TOKEN) {
         return json({ error: "broker not configured" }, 500);
       }
       if (!authorized(request, env)) return json({ error: "unauthorized" }, 401);
       try {
-        if (pathname === "/ticket") return json(await handleTicket(env));
-        if (pathname === "/access-token") return json(await handleAccessToken(env));
+        if (pathname === "/ticket" || pathname === "/access-token") {
+          if (!env.DINGTALK_CLIENT_ID || !env.DINGTALK_CLIENT_SECRET) {
+            return json({ error: "broker not configured" }, 500);
+          }
+          if (pathname === "/ticket") return json(await handleTicket(env));
+          return json(await handleAccessToken(env));
+        }
         if (mediaMatch) {
           if (!env.DB) return json({ error: "queue not configured" }, 503);
           const row = await env.DB.prepare(

@@ -6,7 +6,7 @@
   "private": true,
   "scripts": {
     "deploy": "wrangler deploy",
-    "test": "node --test test/index.test.js test/queue.test.js"
+    "test": "node --test test/index.test.js test/queue.test.js test/telegram.test.js"
   },
   "type": "module"
 }

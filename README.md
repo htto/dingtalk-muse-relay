@@ -157,6 +157,56 @@ routeKey——只设 `callbackType=HTTP` 不带 routeKey，点击不会被投递
    瞬间中断；已执行的不可逆步骤如实说明。并发上限 3，回复带上下文引用
    防乱序答非所问。示例 prompt 见 `examples/agent-prompt.md`。
 
+## Telegram 接入（可选，与钉钉共用队列）
+
+同一套路：Telegram Bot webhook → Worker `/telegram/callback` → 同一个
+D1 队列（`messages.channel='telegram'`）→ Muse 侧 5 秒轮询调度，
+回复按 channel 自动路由（Bot API `sendMessage`，按钮为原生
+inline keyboard，点后按钮清除、第一次点击生效，追问发新按钮）。
+文本/图片/文件/语音入队，媒体 ≤1.5MB 存 D1；收到贴 🤔、回复后 👌。
+与钉钉不同：**不需要企业权限、不需要自有域名**，`*.workers.dev`
+地址 Telegram 就接受；不用自建卡片模板。
+
+### 步骤
+
+1. 在 Telegram 找 **@BotFather** → `/newbot` 按提示建 bot，拿到
+   bot token。token 只填进 Worker Secret，**不进聊天/代码/日志**。
+2. 已有 D1 数据库先跑迁移（新装跳过，`schema.sql` 已含该列）：
+   `npx wrangler d1 execute dingtalk-relay --remote --file=worker/migrations/001-add-channel.sql`
+   （或粘到 dashboard D1 Console；报 duplicate column 说明已跑过。）
+   **迁移必须在部署新代码之前。**
+3. 给 Worker 加三个 Secret（dashboard：Worker → Settings →
+   Variables and Secrets → Add → 类型选 Secret；或
+   `npx wrangler secret put <名称>`）：
+   - `TELEGRAM_BOT_TOKEN`：BotFather 给的 token，本人粘贴；
+   - `TELEGRAM_WEBHOOK_SECRET`：自己生成一串长随机字符；
+   - `TELEGRAM_ALLOWED_CHAT_IDS`：允许入队的 chat_id，逗号分隔。
+     未配置时所有 Telegram 消息一律拒绝入队（安全默认）。
+4. 部署 Worker 后注册 webhook（在自己终端跑，token 不要发给任何人；
+   `secret_token` 填上一步的 `TELEGRAM_WEBHOOK_SECRET`）：
+
+   ```bash
+   curl "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
+     -d "url=https://<worker>.workers.dev/telegram/callback" \
+     -d "secret_token=<TELEGRAM_WEBHOOK_SECRET>" \
+     -d 'allowed_updates=["message","callback_query"]'
+   ```
+
+   Worker 逐请求校验 `X-Telegram-Bot-Api-Secret-Token` 头，不符返回 401。
+5. 获取自己的 chat_id：先把 bot 加好友发一条消息，此时 allowlist
+   未含你、消息被忽略，但 Worker 日志会打印一行
+   `telegram ignored chat_id=<你的id>`（只记 id，不记内容）；
+   把该 id 填入 `TELEGRAM_ALLOWED_CHAT_IDS` 并重新部署，再发一条
+   应看到 🤔 并收到回复。也可以在 setWebhook 之前用 `getUpdates`
+   看 `message.chat.id`。
+6. 主动发 Telegram：`queue_poller.py send --channel telegram --text "..."`
+   （默认发 allowlist 第一个 chat_id，`--chat-id` 可指定）。
+
+群聊说明：bot 进群后默认开启隐私模式（privacy mode），只能收到
+@它、回复它、或 `/` 命令消息；想收群里全部消息需在 BotFather
+`/setprivacy` 关闭，且群 chat_id（负数）也要加入 allowlist。
+私聊不受影响。注意 Telegram 在部分网络下需代理才能直连。
+
 ## API 参考
 
 Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_TOKEN>`）：
@@ -164,13 +214,14 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 | 接口 | 说明 |
 |---|---|
 | `GET/POST /dingtalk/callback` | 钉钉回调入口（签名校验；GET/check_url 为地址校验探针） |
+| `POST /telegram/callback` | Telegram webhook 入口（secret_token 头校验 + chat_id allowlist） |
 | `GET /health` | `{"ok":true,"queue":true,"pending":n}`，无鉴权，只报计数 |
 | `GET /queue/status` | pending 及各状态计数 |
 | `POST /queue/claim` `{"limit":10}` | 领取 pending（10 分钟未回复自动回队列） |
 | `POST /queue/release` / `POST /queue/ack` `{"id":...}` | 放回队列 / 标记已处理 |
-| `POST /reply` `{"id","text","buttons"?}` | 回复文本或极简选择卡；重复回复 409 |
+| `POST /reply` `{"id","text","buttons"?}` | 按消息 channel 回复（钉钉极简选择卡 / Telegram inline keyboard）；重复回复 409 |
 | `POST /reply-file` `{"id","filename","content_base64"}` | 回复文件（≤20MB） |
-| `POST /send` `{"text","buttons"?,"staff_id"?,"conversation_id"?}` | 主动私聊/群聊 |
+| `POST /send` `{"text","buttons"?,"channel"?,"staff_id"?,"conversation_id"?,"chat_id"?}` | 主动私聊/群聊（channel=telegram 发 Telegram） |
 | `GET /media/<message-id>` | 下载入站媒体（超 1.5MB 的只存 downloadCode 标记） |
 
 `queue_poller.py` 子命令与上表一一对应：
@@ -182,6 +233,9 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 - 钉钉 Client Secret 只存在 Cloudflare Worker Secrets 里，不进代码仓库、
   聊天或日志；Muse 侧只持有 `BROKER_TOKEN`（经安全连接器注入）。
 - 只有 `ALLOWED_STAFF_IDS` 里的人发的消息会被处理，群里其他人 @机器人会被忽略。
+- Telegram 同理：bot token 只存 Worker Secret；只有
+  `TELEGRAM_ALLOWED_CHAT_IDS` 内的 chat 能入队，未配置全部拒绝；
+  webhook 用 secret_token 校验来源。
 - 入站媒体和消息内容存在你自己的 D1 里；回复文件限 workspace 内、
   扩展名白名单，配置文件发不出去。
 - 安全输入卡（填密钥）和系统批准卡不能在钉钉里完成，那一步要回 Muse App，
@@ -198,6 +252,7 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 | 回复 409 | 同一条消息已回复过，防重复机制，属正常 |
 | 媒体取不到 | 超 1.5MB 只存 downloadCode 标记，过期失效；大文件让用户压缩或分开发 |
 | 改了配置不生效 | 钉钉应用改配置必须发布新版本；Worker 改变量/Secret 后要重新部署 |
+| Telegram 发消息没反应 | 查三个 TELEGRAM_* Secret 是否齐全、chat_id 是否在 allowlist（Worker 日志有 ignored chat_id 行）、setWebhook 的 secret_token 是否与 Worker Secret 一致；`getWebhookInfo` 看 last_error_message |
 
 `ALLOWED_STAFF_IDS` 怎么拿：先留空部署，自己给机器人发一条消息，
 从 Worker 日志/D1 里看该消息的 `senderStaffId`，填入后重新部署；

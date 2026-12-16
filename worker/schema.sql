@@ -7,6 +7,7 @@
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   msg_id TEXT UNIQUE,
+  channel TEXT NOT NULL DEFAULT 'dingtalk',  -- dingtalk | telegram
   type TEXT,
   sender_staff_id TEXT,
   conversation_id TEXT,

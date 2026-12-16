@@ -1,0 +1,311 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import worker, {
+  normalizeTelegramUpdate,
+  telegramInlineKeyboard,
+} from "../src/index.js";
+
+// Minimal in-memory D1 fake covering the SQL shapes the Worker uses,
+// including the channel column appended to the messages insert.
+class FakeD1 {
+  constructor() {
+    this.messages = new Map();
+    this.media = new Map();
+    this.cards = new Map();
+  }
+  prepare(sql) {
+    const db = this;
+    return {
+      args: [],
+      bind(...args) {
+        this.args = args;
+        return this;
+      },
+      async run() {
+        const a = this.args;
+        if (sql.startsWith("INSERT OR IGNORE INTO messages")) {
+          const [id, msgId, type, staff, conv, convType, text, payload,
+            created, cardId, mediaRef, webhook, expires, channel] = a;
+          const dupeCard = type === "card_callback" && cardId &&
+            [...db.messages.values()].some(
+              (m) => m.type === "card_callback" && m.card_instance_id === cardId);
+          if (db.messages.has(id) || dupeCard) return { meta: { changes: 0 } };
+          db.messages.set(id, {
+            id, msg_id: msgId, channel, type, sender_staff_id: staff,
+            conversation_id: conv, conversation_type: convType, text,
+            payload_json: payload, status: "pending", created_at: created,
+            claimed_at: null, replied_at: null, error: null,
+            card_instance_id: cardId, media_ref: mediaRef,
+            session_webhook: webhook, session_expires_at: expires,
+          });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("SET status='pending', claimed_at=NULL WHERE status='claimed'")) {
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("SET status='claimed'")) {
+          const m = db.messages.get(a[1]);
+          if (m && m.status === "pending") {
+            m.status = "claimed"; m.claimed_at = a[0];
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("SET status='replied'")) {
+          const m = db.messages.get(a[1] || a[0]);
+          if (m) { m.status = "replied"; m.replied_at = a[0]; }
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("INSERT OR REPLACE INTO media")) {
+          db.media.set(a[0], {
+            message_id: a[0], content_type: a[1], size: a[2], data: a[3],
+          });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("SET media_ref")) {
+          const m = db.messages.get(a[1]);
+          if (m) m.media_ref = a[0];
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("SET error=")) {
+          const m = db.messages.get(a[1]);
+          if (m) m.error = a[0];
+          return { meta: { changes: 1 } };
+        }
+        return { meta: { changes: 0 } };
+      },
+      async first() {
+        if (sql.includes("FROM messages WHERE id = ?")) {
+          return db.messages.get(this.args[0]) || null;
+        }
+        if (sql.includes("COUNT(*)")) {
+          return { n: [...db.messages.values()].filter((m) => m.status === "pending").length };
+        }
+        return null;
+      },
+      async all() {
+        const limit = this.args[0] || 10;
+        return {
+          results: [...db.messages.values()]
+            .filter((m) => m.status === "pending")
+            .sort((x, y) => x.created_at - y.created_at)
+            .slice(0, limit),
+        };
+      },
+    };
+  }
+}
+
+function makeEnv() {
+  return {
+    BROKER_TOKEN: "broker-token-test",
+    TELEGRAM_BOT_TOKEN: "123456:test-bot-token",
+    TELEGRAM_WEBHOOK_SECRET: "webhook-secret-test",
+    TELEGRAM_ALLOWED_CHAT_IDS: "424242",
+    DB: new FakeD1(),
+  };
+}
+
+function mockFetch() {
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url).includes("/file/bot")) {
+      return new Response(new Uint8Array([0xff, 0xd8, 0xff]), {
+        status: 200, headers: { "Content-Type": "image/jpeg" },
+      });
+    }
+    let result = { message_id: 900 };
+    if (String(url).includes("/getFile")) result = { file_path: "photos/x.jpg" };
+    return new Response(JSON.stringify({ ok: true, result }), {
+      status: 200, headers: { "Content-Type": "application/json" },
+    });
+  };
+  return calls;
+}
+
+const ctx = { waitUntil(p) { this.pending = (this.pending || []).concat(p); } };
+const auth = {
+  Authorization: "Bearer broker-token-test",
+  "Content-Type": "application/json",
+};
+
+function tgPost(env, update, secret = "webhook-secret-test") {
+  return worker.fetch(new Request("https://x/telegram/callback", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-telegram-bot-api-secret-token": secret,
+    },
+    body: JSON.stringify(update),
+  }), env, ctx);
+}
+
+const textUpdate = {
+  update_id: 1,
+  message: {
+    message_id: 10,
+    from: { id: 424242 },
+    chat: { id: 424242, type: "private" },
+    text: "你好",
+  },
+};
+
+test("normalizeTelegramUpdate text / photo / callback", () => {
+  const msg = normalizeTelegramUpdate(textUpdate);
+  assert.equal(msg.channel, "telegram");
+  assert.equal(msg.id, "tg:424242:10");
+  assert.equal(msg.text, "你好");
+
+  const photo = normalizeTelegramUpdate({
+    message: {
+      message_id: 11, from: { id: 424242 },
+      chat: { id: 424242, type: "private" },
+      photo: [{ file_id: "small" }, { file_id: "large" }],
+      caption: "看图",
+    },
+  });
+  assert.equal(photo.type, "picture");
+  assert.equal(photo.download_code, "large");
+  assert.equal(photo.media_ref, "tgfile:large");
+  assert.equal(photo.text, "看图");
+
+  const cb = normalizeTelegramUpdate({
+    callback_query: {
+      id: "cb1", from: { id: 424242 }, data: "confirm",
+      message: { message_id: 12, chat: { id: 424242, type: "private" } },
+    },
+  });
+  assert.equal(cb.type, "card_callback");
+  assert.equal(cb.action, "confirm");
+  assert.equal(cb.card_instance_id, "tg:424242:12");
+});
+
+test("telegramInlineKeyboard", () => {
+  const kb = telegramInlineKeyboard([
+    { text: "确认", action: "confirm" },
+    { text: "打开", url: "https://example.test" },
+  ]);
+  assert.deepEqual(kb.inline_keyboard[0], [{ text: "确认", callback_data: "confirm" }]);
+  assert.deepEqual(kb.inline_keyboard[1], [{ text: "打开", url: "https://example.test" }]);
+});
+
+test("secret check + allowlist + unconfigured rejects all", async () => {
+  const env = makeEnv();
+  mockFetch();
+  let resp = await tgPost(env, textUpdate, "wrong-secret");
+  assert.equal(resp.status, 401);
+  assert.equal(env.DB.messages.size, 0);
+
+  // Stranger chat: acknowledged, dropped.
+  const stranger = structuredClone(textUpdate);
+  stranger.message.chat.id = 999;
+  stranger.message.from.id = 999;
+  resp = await tgPost(env, stranger);
+  assert.equal((await resp.json()).ignored, true);
+  assert.equal(env.DB.messages.size, 0);
+
+  // No allowlist configured: even the owner is rejected until set.
+  const env2 = makeEnv();
+  delete env2.TELEGRAM_ALLOWED_CHAT_IDS;
+  resp = await tgPost(env2, textUpdate);
+  assert.equal((await resp.json()).ignored, true);
+  assert.equal(env2.DB.messages.size, 0);
+
+  // No bot token / secret: endpoint disabled.
+  const env3 = makeEnv();
+  delete env3.TELEGRAM_BOT_TOKEN;
+  resp = await tgPost(env3, textUpdate);
+  assert.equal(resp.status, 503);
+});
+
+test("text queues, claim carries channel, reply routes to telegram", async () => {
+  const env = makeEnv();
+  const calls = mockFetch();
+  let resp = await tgPost(env, textUpdate);
+  assert.equal((await resp.json()).queued, true);
+  resp = await tgPost(env, textUpdate); // duplicate delivery
+  assert.equal((await resp.json()).queued, false);
+  assert.equal(env.DB.messages.size, 1);
+  await Promise.all(ctx.pending || []);
+  assert.ok(calls.some((c) => c.url.includes("/setMessageReaction")));
+
+  resp = await worker.fetch(new Request("https://x/queue/claim", {
+    method: "POST", headers: auth, body: JSON.stringify({ limit: 10 }),
+  }), env, ctx);
+  const claimed = await resp.json();
+  assert.equal(claimed.messages.length, 1);
+  assert.equal(claimed.messages[0].channel, "telegram");
+  assert.equal(claimed.messages[0].id, "tg:424242:10");
+
+  resp = await worker.fetch(new Request("https://x/reply", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({
+      id: "tg:424242:10", text: "老大好，选一个",
+      buttons: [{ text: "确认", action: "confirm" }, { text: "取消", action: "cancel" }],
+    }),
+  }), env, ctx);
+  const body = await resp.json();
+  assert.equal(resp.status, 200);
+  assert.equal(body.channel, "telegram_buttons");
+  const send = calls.find((c) => c.url.includes("/sendMessage"));
+  const sendBody = JSON.parse(send.init.body);
+  assert.equal(sendBody.chat_id, "424242");
+  assert.deepEqual(sendBody.reply_markup.inline_keyboard[0],
+    [{ text: "确认", callback_data: "confirm" }]);
+  assert.equal(env.DB.messages.get("tg:424242:10").status, "replied");
+});
+
+test("button callback first click wins, reply clears markup", async () => {
+  const env = makeEnv();
+  const calls = mockFetch();
+  const click = (id, action) => tgPost(env, {
+    callback_query: {
+      id, from: { id: 424242 }, data: action,
+      message: { message_id: 12, chat: { id: 424242, type: "private" } },
+    },
+  });
+  assert.equal((await (await click("cb1", "confirm")).json()).queued, true);
+  assert.equal((await (await click("cb2", "cancel")).json()).queued, false);
+  assert.equal(env.DB.messages.size, 1);
+  await Promise.all(ctx.pending || []);
+  assert.ok(calls.some((c) => c.url.includes("/answerCallbackQuery")));
+  assert.ok(calls.some((c) => c.url.includes("/editMessageReplyMarkup")));
+
+  const resp = await worker.fetch(new Request("https://x/reply", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({ id: "tg:cb:cb1", text: "已确认" }),
+  }), env, ctx);
+  assert.equal((await resp.json()).channel, "telegram");
+  assert.ok(calls.some((c) => c.url.includes("/sendMessage")));
+});
+
+test("photo media downloaded into D1", async () => {
+  const env = makeEnv();
+  mockFetch();
+  const resp = await tgPost(env, {
+    message: {
+      message_id: 11, from: { id: 424242 },
+      chat: { id: 424242, type: "private" },
+      photo: [{ file_id: "large" }],
+    },
+  });
+  assert.equal((await resp.json()).queued, true);
+  await Promise.all(ctx.pending || []);
+  const media = env.DB.media.get("tg:424242:11");
+  assert.ok(media, "media stored");
+  assert.equal(media.size, 3);
+  assert.equal(env.DB.messages.get("tg:424242:11").media_ref, "d1:tg:424242:11");
+});
+
+test("proactive send routes by channel", async () => {
+  const env = makeEnv();
+  const calls = mockFetch();
+  const resp = await worker.fetch(new Request("https://x/send", {
+    method: "POST", headers: auth,
+    body: JSON.stringify({ channel: "telegram", text: "任务完成" }),
+  }), env, ctx);
+  assert.equal((await resp.json()).channel, "telegram");
+  const send = calls.find((c) => c.url.includes("/sendMessage"));
+  assert.equal(JSON.parse(send.init.body).chat_id, "424242");
+});
