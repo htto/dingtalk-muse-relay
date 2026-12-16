@@ -22,7 +22,7 @@ Cloudflare D1 队列（messages / media / cards 三张表）
         ▲
         │  queue_poller.py：claim 领取 / reply 回复 / send 主动发
         │  （Bearer BROKER_TOKEN，经 Muse 安全连接器注入，不落盘）
-Muse 侧 hook 每 10 秒查一次 Worker /health 的 pending 计数，
+Muse 侧 hook 每 5 秒查一次 Worker /health 的 pending 计数，
 有新消息就唤醒 Muse 处理
         │
         ▼
@@ -144,8 +144,10 @@ routeKey——只设 `callbackType=HTTP` 不带 routeKey，点击不会被投递
 1. `BROKER_TOKEN` 存入 Muse 安全连接器（`custom.dingtalk-broker`），
    不经过聊天；`queue_poller.py` 请求时由连接器注入，token 不出现在
    代码、命令行和日志里。
-2. hook 每 10 秒轮询 Worker `/health` 的 pending 计数，有新消息唤醒 Muse
-   用 `queue_poller.py claim` 领取、处理、`reply` 回复。
+2. hook 每 5 秒轮询 Worker `/health` 的 pending 计数，有新消息唤醒 Muse
+   用 `queue_poller.py claim` 领取、处理、`reply` 回复。间隔可调：
+   5 秒约 1.7 万次请求/天，仍在 Cloudflare 免费额度（10 万次/天）内；
+   调到 2 秒约 4.3 万次/天也够，但收益递减。
 3. 看门狗定期查队列健康；额度提醒等主动消息走 `queue_poller.py send`。
 
 ## API 参考
@@ -212,7 +214,7 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 
 ## 限制
 
-- 不是实时聊天：hook 轮询间隔约 10 秒加处理时间，通常几十秒内回复，
+- 不是实时聊天：hook 轮询间隔约 5 秒加处理时间，通常几十秒内回复，
   复杂任务更久。🤔 出现表示消息已入队；没出现说明回调没到，先查 Worker 健康。
 - 入站媒体超过 1.5MB 不存 D1，只留 downloadCode 标记，过期后可能取不到。
 - 群聊只处理 @机器人 的消息，且发送者仍须在 allowlist 内。

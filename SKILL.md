@@ -114,9 +114,10 @@ description: 把钉钉机器人消息转发给一个 AI agent（Muse 或其它 a
 
 1. `BROKER_TOKEN` 存入 agent 的安全连接器/密钥管理，`queue_poller.py`
    请求时注入；token 不出现在代码、命令行、日志。
-2. 轮询：每 10 秒查 `https://dingtalk.<你的域名>/health` 的 `pending`
+2. 轮询：每 5 秒查 `https://dingtalk.<你的域名>/health` 的 `pending`
    （公开接口，只报计数，轮询脚本无需凭据；示例 `examples/hook-poll.sh`）。
-   pending > 0 时唤醒 agent。
+   pending > 0 时唤醒 agent。间隔可调：5 秒约 1.7 万次请求/天，
+   仍在 Cloudflare 免费额度（10 万次/天）内；2 秒约 4.3 万次/天也够。
    其它 agent 没有 hook 时，用 cron/定时任务同理：查 pending，有才领取处理。
 3. 领取与回复循环（示例 prompt：`examples/agent-prompt.md`）：
    - `queue_poller.py claim --broker-url https://<worker>.workers.dev --limit 10`

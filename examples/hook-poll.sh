@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Muse-side hook example: poll the Worker's public /health pending count
-# every ~10s; wake the agent when messages are waiting.
+# every ~5s; wake the agent when messages are waiting.
 # Adapt the wake/silent calls to your agent runtime's hook API.
 set -euo pipefail
 HEALTH_URL="https://<your-domain>/health"   # custom domain bound to the Worker
