@@ -124,9 +124,14 @@ description: 把钉钉机器人消息转发给一个 AI agent（Muse 或其它 a
      （poller 走 workers.dev 即可；注意连接器凭据通常绑定该域名）
    - 处理消息；媒体用 `media` 子命令下载后再读（语音转写、图片/文件直读）。
    - `reply --id <id> --text "..."` 回复；选择题加 `--buttons`；
-     文件先 `reply-file` 再文本说明；处理不了 `release`，不用回复 `ack`。
-   - 领取后 10 分钟未回复消息自动回队列（lease），不会卡死；
-     同一条重复回复返回 409，防重复。
+     文件 `reply-file`（默认标记已回复，后跟文本加 `--then-text`）；
+     处理不了 `release`（attempts 满 5 死信），不用回复 `ack`。
+     reply/reply-file/release/ack 带 claim 的 `--claim-token`，长任务
+     超过 10 分钟用 `extend` 续租，否则回收后旧 token 回复被拒。
+   - 领取后 10 分钟未回复消息自动回队列（lease，attempts+1、token 轮换），
+     不会卡死也不会被旧 agent 重复回复；重复回复返回 409。
+   - 媒体 1.5–20MB 分片存 D1；下载失败留 `media_failed:` 标记；
+     claim 等媒体落定最多 30 秒。已有库升级先跑 migrations 002/003。
    - 主动私聊用 `send`（任务完成、需人类决策时）。
    - 发送结果不明确（网络错误）时不要重发，可能已送达，重复比丢失更糟。
    - 调度模式（推荐）：整批领取后先分诊。简单问题当场答；长任务登记共享
@@ -135,7 +140,7 @@ description: 把钉钉机器人消息转发给一个 AI agent（Muse 或其它 a
      发送/删除）前必须复查状态并服从，后到否决优先于先前指令。并发
      上限建议 3，回复带上下文引用防乱序。边界：否决在单个工具调用中
      到达时调用结束后生效，已执行的不可逆步骤只能如实说明、无法撤销。
-4. 看门狗：定期查 `/health` 与 pending 积压，异常主动通知人类
+4. 看门狗：定期查 `/health` 的 pending/stale_claimed/dead 与 version，异常主动通知人类
    （示例 `examples/watchdog-and-reminders.md`）。
 
 验证：`queue_poller.py status` 正常返回计数。

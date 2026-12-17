@@ -29,14 +29,20 @@ adjust a running long task.
       on finish `done` + proactive DM with the result. A veto arriving during
       a single tool call takes effect after that call / before the next step,
       not instantly — say so honestly.
-3. Reply: `queue_poller.py reply --id <id> --text "..."` — plain text bubble,
+3. Reply: `queue_poller.py reply --id <id> --claim-token <token> --text "..."` — plain text bubble,
    prefixed with a context quote (e.g. 关于「部署X」:) so out-of-order
    replies stay unambiguous.
    - Choice/confirmation: add `--buttons '[{"text":"确认","action":"confirm"},{"text":"取消","action":"cancel"}]'`.
      First click wins; a follow-up question needs a FRESH card.
    - Media: `queue_poller.py media --id <id> --out <path>` then read it.
-   - File: `reply-file` first, then a text `reply` explaining it.
-   - Cannot handle now: `release --id <id>`. No reply needed: `ack --id <id>`.
+   - File: `reply-file --claim-token <token>` (marks replied; add
+     `--then-text` when a text reply follows).
+   - Cannot handle now: `release --id <id> --claim-token <token>`
+     (attempts+1, dead-letters at 5). No reply needed: `ack` likewise.
+   - Pass the claim output's `claim_token` to reply/reply-file/release/ack;
+     for long tasks `extend --id <id> --claim-token <token>` before the
+     10-minute lease expires, or a reclaimed message will reject the
+     stale reply with 409.
 4. Proactive DM (task done / decision needed): `queue_poller.py send --text "..."`
    (DingTalk by default; add `--channel telegram` for Telegram).
 5. Never ask the user to send secrets in DingTalk/Telegram; secure-entry/approval cards

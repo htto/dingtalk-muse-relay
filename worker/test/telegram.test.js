@@ -12,6 +12,7 @@ class FakeD1 {
     this.messages = new Map();
     this.media = new Map();
     this.cards = new Map();
+    this.chunks = [];
   }
   prepare(sql) {
     const db = this;
@@ -35,31 +36,107 @@ class FakeD1 {
             conversation_id: conv, conversation_type: convType, text,
             payload_json: payload, status: "pending", created_at: created,
             claimed_at: null, replied_at: null, error: null,
+            attempts: 0, claim_token: null,
             card_instance_id: cardId, media_ref: mediaRef,
             session_webhook: webhook, session_expires_at: expires,
           });
           return { meta: { changes: 1 } };
         }
-        if (sql.includes("SET status='pending', claimed_at=NULL WHERE status='claimed'")) {
+        if (sql.includes("status='dead'") && sql.includes("status='replying'")) {
+          let n = 0;
+          for (const m of db.messages.values()) {
+            if (m.status === "replying" && m.claimed_at < a[0]) {
+              m.status = "dead"; m.claim_token = null;
+              m.error = "reply outcome unknown after lease expiry"; n++;
+            }
+          }
+          return { meta: { changes: n } };
+        }
+        if (sql.includes("attempts = COALESCE") && sql.includes("claimed_at < ?")) {
+          let n = 0;
+          for (const m of db.messages.values()) {
+            if (m.status === "claimed" && m.claimed_at < a[1]) {
+              m.attempts = (m.attempts || 0) + 1;
+              m.status = m.attempts >= a[0] ? "dead" : "pending";
+              m.claimed_at = null; m.claim_token = null; n++;
+            }
+          }
+          return { meta: { changes: n } };
+        }
+        if (sql.includes("attempts = COALESCE") && sql.includes("WHERE id=?")) {
+          const m = db.messages.get(a[2]);
+          if (m && m.status === "claimed") {
+            m.attempts = (m.attempts || 0) + 1;
+            m.status = m.attempts >= a[0] ? "dead" : "pending";
+            if (m.status === "dead") m.error = "dead-lettered after max attempts";
+            m.claimed_at = null; m.claim_token = null;
+            return { meta: { changes: 1 } };
+          }
           return { meta: { changes: 0 } };
         }
         if (sql.includes("SET status='claimed'")) {
-          const m = db.messages.get(a[1]);
+          const m = db.messages.get(a[2]);
           if (m && m.status === "pending") {
-            m.status = "claimed"; m.claimed_at = a[0];
+            m.status = "claimed"; m.claimed_at = a[0]; m.claim_token = a[1];
             return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("SET status='replying'")) {
+          const m = db.messages.get(a[0]);
+          if (m && m.status === "claimed") {
+            m.status = "replying"; return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("SET status='claimed', error=")) {
+          const m = db.messages.get(a[1]);
+          if (m && m.status === "replying") {
+            m.status = "claimed"; m.error = a[0];
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("SET claimed_at=?")) {
+          const m = db.messages.get(a[1]);
+          if (m && m.status === "claimed") {
+            m.claimed_at = a[0]; return { meta: { changes: 1 } };
           }
           return { meta: { changes: 0 } };
         }
         if (sql.includes("SET status='replied'")) {
           const m = db.messages.get(a[1] || a[0]);
-          if (m) { m.status = "replied"; m.replied_at = a[0]; }
+          if (m) {
+            m.status = "replied"; m.replied_at = a[0]; m.claim_token = null;
+            if (sql.includes("error=NULL")) m.error = null;
+          }
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("INSERT OR REPLACE INTO cards")) {
+          db.cards.set(a[0], {
+            card_instance_id: a[0], text: a[1], created_at: a[2],
+            allowed_actions: a[3], recipient_staff_id: a[4], expires_at: a[5],
+          });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("DELETE FROM media_chunks")) {
+          db.chunks = db.chunks.filter((c) => c.message_id !== a[0]);
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("INSERT INTO media_chunks")) {
+          db.chunks.push({
+            message_id: a[0], idx: a[1], content_type: a[2],
+            size: a[3], data: a[4], created_at: a[5],
+          });
           return { meta: { changes: 1 } };
         }
         if (sql.startsWith("INSERT OR REPLACE INTO media")) {
-          db.media.set(a[0], {
-            message_id: a[0], content_type: a[1], size: a[2], data: a[3],
-          });
+          db.media.set(a[0], { message_id: a[0], content_type: a[1], size: a[2], data: a[3] });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("SET media_ref = ?, error = ?")) {
+          const m = db.messages.get(a[2]);
+          if (m) { m.media_ref = a[0]; m.error = a[1]; }
           return { meta: { changes: 1 } };
         }
         if (sql.includes("SET media_ref")) {
@@ -78,16 +155,38 @@ class FakeD1 {
         if (sql.includes("FROM messages WHERE id = ?")) {
           return db.messages.get(this.args[0]) || null;
         }
+        if (sql.includes("COUNT(*)") && sql.includes("claimed_at < ?")) {
+          return { n: [...db.messages.values()].filter(
+            (m) => ["claimed", "replying"].includes(m.status) &&
+              m.claimed_at < this.args[0]).length };
+        }
         if (sql.includes("COUNT(*)")) {
           return { n: [...db.messages.values()].filter((m) => m.status === "pending").length };
         }
         return null;
       },
       async all() {
-        const limit = this.args[0] || 10;
+        if (sql.includes("FROM media_chunks")) {
+          return {
+            results: db.chunks
+              .filter((c) => c.message_id === this.args[0])
+              .sort((x, y) => x.idx - y.idx),
+          };
+        }
+        if (sql.includes("GROUP BY status")) {
+          const counts = {};
+          for (const m of db.messages.values()) counts[m.status] = (counts[m.status] || 0) + 1;
+          return { results: Object.entries(counts).map(([status, n]) => ({ status, n })) };
+        }
+        const cutoff = this.args.length > 1 ? this.args[0] : 0;
+        const limit = this.args.length > 1 ? this.args[1] : (this.args[0] || 10);
         return {
           results: [...db.messages.values()]
             .filter((m) => m.status === "pending")
+            .filter((m) => !(
+              (String(m.media_ref || "").startsWith("download:") ||
+               String(m.media_ref || "").startsWith("tgfile:")) &&
+              m.created_at > cutoff))
             .sort((x, y) => x.created_at - y.created_at)
             .slice(0, limit),
         };
@@ -242,6 +341,7 @@ test("text queues, claim carries channel, reply routes to telegram", async () =>
     method: "POST", headers: auth,
     body: JSON.stringify({
       id: "tg:424242:10", text: "老大好，选一个",
+      claim_token: claimed.messages[0].claim_token,
       buttons: [{ text: "确认", action: "confirm" }, { text: "取消", action: "cancel" }],
     }),
   }), env, ctx);
@@ -272,9 +372,16 @@ test("button callback first click wins, reply clears markup", async () => {
   assert.ok(calls.some((c) => c.url.includes("/answerCallbackQuery")));
   assert.ok(calls.some((c) => c.url.includes("/editMessageReplyMarkup")));
 
+  const claimResp = await worker.fetch(new Request("https://x/queue/claim", {
+    method: "POST", headers: auth, body: JSON.stringify({ limit: 10 }),
+  }), env, ctx);
+  const claimed = await claimResp.json();
   const resp = await worker.fetch(new Request("https://x/reply", {
     method: "POST", headers: auth,
-    body: JSON.stringify({ id: "tg:cb:cb1", text: "已确认" }),
+    body: JSON.stringify({
+      id: "tg:cb:cb1", text: "已确认",
+      claim_token: claimed.messages[0].claim_token,
+    }),
   }), env, ctx);
   assert.equal((await resp.json()).channel, "telegram");
   assert.ok(calls.some((c) => c.url.includes("/sendMessage")));

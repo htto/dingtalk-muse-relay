@@ -50,10 +50,13 @@ Worker 用机器人 OpenAPI（或未过期的 sessionWebhook）把回复发回�
    allowlist 内（不在名单内的消息直接忽略），按消息 ID 去重后写入 D1，
    状态 `pending`，并立即在用户气泡上贴 🤔 表示已收到。
 4. 图片/语音/视频/文件消息：Worker 趁 downloadCode 未过期先把媒体下载下来，
-   小文件（≤1.5MB）存入 D1，队列里留引用；超限只留标记。
+   ≤1.5MB 存入 D1 单行；1.5–20MB 分片存 `media_chunks`（下载时重组）；
+   超 20MB 只留 oversize 标记。下载失败在 `media_ref` 留 `media_failed:` 标记，
+   claim 会等媒体下载落定（最多 30 秒）再领取。
 5. Muse 侧 hook 发现 pending > 0，唤醒 Muse，用 `queue_poller.py claim`
-   领取消息（状态变 `claimed`；10 分钟内未回复会自动回到队列，防止领取后
-   进程死掉把消息卡住）。
+   领取消息（状态变 `claimed` 并发 `claim_token`；10 分钟未回复自动回队列，
+   token 轮换使旧 agent 的迟到回复被拒 409，防重复；长任务用 `extend` 续租）。
+   `release`/过期回收计 `attempts`，满 5 次进死信 `dead` 不再循环。
 6. Muse 处理消息（需要媒体时用 `queue_poller.py media` 下载到本地再读），
    然后回复。
 
@@ -67,11 +70,14 @@ Worker 用机器人 OpenAPI（或未过期的 sessionWebhook）把回复发回�
    `--buttons '[{"text":"确认","action":"confirm"},{"text":"取消","action":"cancel"}]'`，
    Worker 发一张极简选择卡（无标题、无底部 👍👎，正文 + 横排按钮）。
 4. 发文件用 `queue_poller.py reply-file --id <msg-id> --file <path>`
-   （限 `~/workspace` 内、≤20MB、常见文档/图片类型）；它不标记已回复，
-   后面再跟一条文本 `reply` 说明。
+   （限 `~/workspace` 内、≤20MB、常见文档/图片类型）；默认标记已回复，
+   后面还要跟文本说明时加 `--then-text`。reply/reply-file/release/ack
+   都带 claim 输出的 `--claim-token`。
 5. 主动私聊（任务完成、需要用户确认时）用 `queue_poller.py send --text "..."`，
    默认发给 allowlist 第一位用户，也可带按钮。
-6. 处理不了的消息用 `release` 放回队列；不需要回复的用 `ack` 标记已处理。
+6. 处理不了的消息用 `release` 放回队列（计 attempts，满 5 次死信）；
+   不需要回复的用 `ack` 标记已处理。选择卡模板宽约 362px、按钮横排，
+   多个/长按钮时 Worker 自动把完整选项列在正文、按钮缩为序号。
 
 ### 卡片按钮点击
 
@@ -130,8 +136,9 @@ routeKey——只设 `callbackType=HTTP` 不带 routeKey，点击不会被投递
    机器人 HTTP 回调是明文 JSON + Client Secret 签名，不需要额外的
    Token/AESKey；只有加密事件订阅回调才需要 `CALLBACK_TOKEN` /
    `CALLBACK_AES_KEY`（代码已兼容，一般不用）。
-6. 部署 `worker/src/index.js`，访问 `/health` 应返回
-   `{"ok":true,"queue":true,"pending":0}`。
+6. 部署 `worker/src/index.js`，访问 `/health` 应返回含 `version`/`pending`/`counts`/`stale_claimed`/`dead`
+   的 JSON（`pending:0`，部署后核对 `version` 确认新版生效）。
+   已有库部署新版前先按序跑 `worker/migrations/*.sql`。
 
 极简选择卡模板在钉钉卡片搭建平台创建：两个变量 `content`（Markdown 正文）
 和 `btns`（按钮数组的 JSON 字符串，每个按钮含 `text`/`color`/`status`/`event`，
@@ -224,17 +231,17 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 | `POST /telegram/callback` | Telegram webhook 入口（secret_token 头校验 + chat_id allowlist） |
 | `POST /telegram/setup` `{"url"?}` | Worker 用自己的 Secret 调 setWebhook（Bearer 鉴权，不回显 token/secret） |
 | `GET /telegram/webhook-info` | getWebhookInfo（Bearer 鉴权） |
-| `GET /health` | `{"ok":true,"queue":true,"pending":n}`，无鉴权，只报计数 |
+| `GET /health` | `{"ok":true,"version":...,"pending":n,"counts":{...},"stale_claimed":n,"dead":n}`，无鉴权，只报计数 |
 | `GET /queue/status` | pending 及各状态计数 |
-| `POST /queue/claim` `{"limit":10}` | 领取 pending（10 分钟未回复自动回队列） |
-| `POST /queue/release` / `POST /queue/ack` `{"id":...}` | 放回队列 / 标记已处理 |
-| `POST /reply` `{"id","text","buttons"?}` | 按消息 channel 回复（钉钉极简选择卡 / Telegram inline keyboard）；重复回复 409 |
-| `POST /reply-file` `{"id","filename","content_base64"}` | 回复文件（≤20MB） |
+| `POST /queue/claim` `{"limit":10}` | 领取 pending，返回 `claim_token`/`attempts`（10 分钟未回复自动回队列并轮换 token） |
+| `POST /queue/release` / `POST /queue/ack` / `POST /queue/extend` `{"id","claim_token"}` | 放回队列（attempts+1，满 5 死信）/ 标记已处理 / 续租 |
+| `POST /reply` `{"id","text","buttons"?,"claim_token"}` | 按 channel 回复；重复/过期 token 409；长文本分块失败只补发未送达部分 |
+| `POST /reply-file` `{"id","filename","content_base64","claim_token","mark_replied"?}` | 回复文件（≤20MB），默认标记已回复 |
 | `POST /send` `{"text","buttons"?,"channel"?,"staff_id"?,"conversation_id"?,"chat_id"?}` | 主动私聊/群聊（channel=telegram 发 Telegram） |
 | `GET /media/<message-id>` | 下载入站媒体（超 1.5MB 的只存 downloadCode 标记） |
 
 `queue_poller.py` 子命令与上表一一对应：
-`status` / `claim` / `reply` / `reply-file` / `release` / `ack` / `send` / `media` /
+`status` / `claim` / `reply` / `reply-file` / `release` / `ack` / `extend` / `send` / `media` /
 `telegram-setup` / `telegram-webhook-info`，
 均需 `--broker-url https://<worker>.workers.dev`。
 

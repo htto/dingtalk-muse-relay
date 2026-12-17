@@ -11,10 +11,17 @@ Usage (run by Muse / hook / watchdog, not as a daemon):
   python3 queue_poller.py reply   --broker-url ... --id <msg-id> --text "..."
                                   [--buttons '[{"text":"确认","action":"confirm"}]']
   python3 queue_poller.py reply-file --broker-url ... --id <msg-id> --file <path>
-                                  (workspace file, <=20MB; does not mark replied,
-                                   follow with a text reply)
-  python3 queue_poller.py release --broker-url ... --id <msg-id>
-  python3 queue_poller.py ack     --broker-url ... --id <msg-id>
+                                  [--claim-token <token>] [--then-text]
+                                  (workspace file, <=20MB; marks replied,
+                                   --then-text leaves it claimed for a
+                                   following text reply)
+  python3 queue_poller.py release --broker-url ... --id <msg-id> [--claim-token <token>]
+                                  (attempts+1; dead-letters at 5)
+  python3 queue_poller.py ack     --broker-url ... --id <msg-id> [--claim-token <token>]
+  python3 queue_poller.py extend  --broker-url ... --id <msg-id> --claim-token <token>
+                                  (renew the 10-minute claim lease during
+                                   long tasks; claim output carries the token,
+                                   pass it to reply/reply-file/release/ack)
   python3 queue_poller.py send    --broker-url ... --text "..." [--buttons ...]
                                   [--channel telegram [--chat-id <id>]]
                                   (default channel: dingtalk; claim output
@@ -39,6 +46,7 @@ import base64
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -51,6 +59,24 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RuntimeError("redirect refused, verify the endpoint")
 
 
+def http_error_detail(exc: urllib.error.HTTPError) -> str:
+    """Worker error body as text: keep error/detail, never dump headers."""
+    try:
+        raw = exc.read().decode("utf-8", "replace")
+    except Exception:
+        raw = ""
+    detail = raw.strip()
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parts = [str(parsed[k]) for k in ("error", "detail") if parsed.get(k)]
+            if parts:
+                detail = ": ".join(parts)
+    except (ValueError, TypeError):
+        pass
+    return f"HTTP {exc.code}" + (f" {detail[:500]}" if detail else "")
+
+
 def call(broker_url: str, path: str, credential: str,
          payload: dict | None = None, method: str = "POST") -> dict:
     url = broker_url.rstrip("/") + path
@@ -61,8 +87,13 @@ def call(broker_url: str, path: str, credential: str,
     # Cloudflare rejects the default Python-urllib user agent with 403.
     request.add_header("User-Agent", "dingtalk-relay-queue-poller/1.0")
     add_surrogate_to_request(request, credential, allowed_hosts=[host])
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
-        return read_json_response(response)
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
+            return read_json_response(response)
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"queue_poller {path}: {http_error_detail(exc)}") from None
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"queue_poller {path}: network error {exc.reason}") from None
 
 
 def download_media(broker_url: str, msg_id: str, credential: str, out: str) -> dict:
@@ -71,8 +102,15 @@ def download_media(broker_url: str, msg_id: str, credential: str, out: str) -> d
     request = urllib.request.Request(url, method="GET")
     request.add_header("User-Agent", "dingtalk-relay-queue-poller/1.0")
     add_surrogate_to_request(request, credential, allowed_hosts=[host])
-    with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
-        data = response.read()
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
+            data = response.read()
+    except urllib.error.HTTPError as exc:
+        raise SystemExit(f"queue_poller media: {http_error_detail(exc)}") from None
+    except urllib.error.URLError as exc:
+        raise SystemExit(f"queue_poller media: network error {exc.reason}") from None
+    if len(data) > 21 * 1024 * 1024:
+        raise SystemExit("queue_poller media: over 21MB cap, not saved")
     with open(out, "wb") as fh:
         fh.write(data)
     return {"ok": True, "path": out, "size": len(data)}
@@ -82,7 +120,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "command",
-        choices=["status", "claim", "reply", "reply-file", "release", "ack", "send", "media",
+        choices=["status", "claim", "reply", "reply-file", "release", "ack", "extend", "send", "media",
                  "telegram-setup", "telegram-webhook-info"],
     )
     parser.add_argument("--broker-url", required=True)
@@ -97,6 +135,11 @@ def main() -> int:
                         default="dingtalk", help="channel for send")
     parser.add_argument("--chat-id", help="telegram chat id for send "
                         "(default: first TELEGRAM_ALLOWED_CHAT_IDS entry)")
+    parser.add_argument("--claim-token", help="claim_token from claim output; "
+                        "pass to reply/reply-file/release/ack/extend so a "
+                        "stale agent cannot act after lease reclaim")
+    parser.add_argument("--then-text", action="store_true",
+                        help="reply-file: do not mark replied, a text reply follows")
     parser.add_argument("--webhook-url", help="telegram-setup webhook url "
                         "(default: <broker-url>/telegram/callback)")
     args = parser.parse_args()
@@ -109,6 +152,8 @@ def main() -> int:
                       {"limit": args.limit})
     elif args.command == "reply":
         payload = {"id": args.id, "text": args.text}
+        if args.claim_token:
+            payload["claim_token"] = args.claim_token
         if buttons:
             payload["buttons"] = buttons
         result = call(args.broker_url, "/reply", args.credential, payload)
@@ -126,17 +171,22 @@ def main() -> int:
             data = fh.read()
         if not data or len(data) > 20 * 1024 * 1024:
             raise SystemExit("reply-file: file empty or over 20MB")
-        result = call(args.broker_url, "/reply-file", args.credential, {
+        payload = {
             "id": args.id,
             "filename": os.path.basename(path),
             "content_base64": base64.b64encode(data).decode("ascii"),
-        })
-    elif args.command == "release":
-        result = call(args.broker_url, "/queue/release", args.credential,
-                      {"id": args.id})
-    elif args.command == "ack":
-        result = call(args.broker_url, "/queue/ack", args.credential,
-                      {"id": args.id})
+        }
+        if args.claim_token:
+            payload["claim_token"] = args.claim_token
+        if args.then_text:
+            payload["mark_replied"] = False
+        result = call(args.broker_url, "/reply-file", args.credential, payload)
+    elif args.command in ("release", "ack", "extend"):
+        payload = {"id": args.id}
+        if args.claim_token:
+            payload["claim_token"] = args.claim_token
+        result = call(args.broker_url, f"/queue/{args.command}",
+                      args.credential, payload)
     elif args.command == "send":
         payload = {"text": args.text, "channel": args.channel}
         if args.chat_id:

@@ -12,6 +12,7 @@ class FakeD1 {
     this.messages = new Map();
     this.media = new Map();
     this.cards = new Map();
+    this.chunks = [];
   }
   prepare(sql) {
     const db = this;
@@ -35,44 +36,107 @@ class FakeD1 {
             conversation_id: conv, conversation_type: convType, text,
             payload_json: payload, status: "pending", created_at: created,
             claimed_at: null, replied_at: null, error: null,
+            attempts: 0, claim_token: null,
             card_instance_id: cardId, media_ref: mediaRef,
             session_webhook: webhook, session_expires_at: expires,
           });
           return { meta: { changes: 1 } };
         }
-        if (sql.includes("SET status='pending', claimed_at=NULL WHERE status='claimed'")) {
+        if (sql.includes("status='dead'") && sql.includes("status='replying'")) {
           let n = 0;
           for (const m of db.messages.values()) {
-            if (m.status === "claimed" && m.claimed_at < a[0]) {
-              m.status = "pending"; m.claimed_at = null; n++;
+            if (m.status === "replying" && m.claimed_at < a[0]) {
+              m.status = "dead"; m.claim_token = null;
+              m.error = "reply outcome unknown after lease expiry"; n++;
             }
           }
           return { meta: { changes: n } };
         }
-        if (sql.includes("SET status='claimed'")) {
-          const m = db.messages.get(a[1]);
-          if (m && m.status === "pending") {
-            m.status = "claimed"; m.claimed_at = a[0];
+        if (sql.includes("attempts = COALESCE") && sql.includes("claimed_at < ?")) {
+          let n = 0;
+          for (const m of db.messages.values()) {
+            if (m.status === "claimed" && m.claimed_at < a[1]) {
+              m.attempts = (m.attempts || 0) + 1;
+              m.status = m.attempts >= a[0] ? "dead" : "pending";
+              m.claimed_at = null; m.claim_token = null; n++;
+            }
+          }
+          return { meta: { changes: n } };
+        }
+        if (sql.includes("attempts = COALESCE") && sql.includes("WHERE id=?")) {
+          const m = db.messages.get(a[2]);
+          if (m && m.status === "claimed") {
+            m.attempts = (m.attempts || 0) + 1;
+            m.status = m.attempts >= a[0] ? "dead" : "pending";
+            if (m.status === "dead") m.error = "dead-lettered after max attempts";
+            m.claimed_at = null; m.claim_token = null;
             return { meta: { changes: 1 } };
           }
           return { meta: { changes: 0 } };
         }
-        if (sql.includes("SET status='pending', claimed_at=NULL WHERE id=?")) {
+        if (sql.includes("SET status='claimed'")) {
+          const m = db.messages.get(a[2]);
+          if (m && m.status === "pending") {
+            m.status = "claimed"; m.claimed_at = a[0]; m.claim_token = a[1];
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("SET status='replying'")) {
           const m = db.messages.get(a[0]);
-          if (m && m.status === "claimed") m.status = "pending";
-          return { meta: { changes: 1 } };
+          if (m && m.status === "claimed") {
+            m.status = "replying"; return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("SET status='claimed', error=")) {
+          const m = db.messages.get(a[1]);
+          if (m && m.status === "replying") {
+            m.status = "claimed"; m.error = a[0];
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
+        }
+        if (sql.includes("SET claimed_at=?")) {
+          const m = db.messages.get(a[1]);
+          if (m && m.status === "claimed") {
+            m.claimed_at = a[0]; return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 0 } };
         }
         if (sql.includes("SET status='replied'")) {
           const m = db.messages.get(a[1] || a[0]);
-          if (m) { m.status = "replied"; m.replied_at = a[0]; }
+          if (m) {
+            m.status = "replied"; m.replied_at = a[0]; m.claim_token = null;
+            if (sql.includes("error=NULL")) m.error = null;
+          }
           return { meta: { changes: 1 } };
         }
         if (sql.startsWith("INSERT OR REPLACE INTO cards")) {
-          db.cards.set(a[0], { card_instance_id: a[0], text: a[1] });
+          db.cards.set(a[0], {
+            card_instance_id: a[0], text: a[1], created_at: a[2],
+            allowed_actions: a[3], recipient_staff_id: a[4], expires_at: a[5],
+          });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("DELETE FROM media_chunks")) {
+          db.chunks = db.chunks.filter((c) => c.message_id !== a[0]);
+          return { meta: { changes: 1 } };
+        }
+        if (sql.startsWith("INSERT INTO media_chunks")) {
+          db.chunks.push({
+            message_id: a[0], idx: a[1], content_type: a[2],
+            size: a[3], data: a[4], created_at: a[5],
+          });
           return { meta: { changes: 1 } };
         }
         if (sql.startsWith("INSERT OR REPLACE INTO media")) {
           db.media.set(a[0], { message_id: a[0], content_type: a[1], size: a[2], data: a[3] });
+          return { meta: { changes: 1 } };
+        }
+        if (sql.includes("SET media_ref = ?, error = ?")) {
+          const m = db.messages.get(a[2]);
+          if (m) { m.media_ref = a[0]; m.error = a[1]; }
           return { meta: { changes: 1 } };
         }
         if (sql.includes("SET media_ref")) {
@@ -93,21 +157,38 @@ class FakeD1 {
         }
         if (sql.includes("FROM cards")) return db.cards.get(this.args[0]) || null;
         if (sql.includes("FROM media")) return db.media.get(this.args[0]) || null;
+        if (sql.includes("COUNT(*)") && sql.includes("claimed_at < ?")) {
+          return { n: [...db.messages.values()].filter(
+            (m) => ["claimed", "replying"].includes(m.status) &&
+              m.claimed_at < this.args[0]).length };
+        }
         if (sql.includes("COUNT(*)")) {
           return { n: [...db.messages.values()].filter((m) => m.status === "pending").length };
         }
         return null;
       },
       async all() {
+        if (sql.includes("FROM media_chunks")) {
+          return {
+            results: db.chunks
+              .filter((c) => c.message_id === this.args[0])
+              .sort((x, y) => x.idx - y.idx),
+          };
+        }
         if (sql.includes("GROUP BY status")) {
           const counts = {};
           for (const m of db.messages.values()) counts[m.status] = (counts[m.status] || 0) + 1;
           return { results: Object.entries(counts).map(([status, n]) => ({ status, n })) };
         }
-        const limit = this.args[0] || 10;
+        const cutoff = this.args.length > 1 ? this.args[0] : 0;
+        const limit = this.args.length > 1 ? this.args[1] : (this.args[0] || 10);
         return {
           results: [...db.messages.values()]
             .filter((m) => m.status === "pending")
+            .filter((m) => !(
+              (String(m.media_ref || "").startsWith("download:") ||
+               String(m.media_ref || "").startsWith("tgfile:")) &&
+              m.created_at > cutoff))
             .sort((x, y) => x.created_at - y.created_at)
             .slice(0, limit),
         };
@@ -232,7 +313,7 @@ test("callback queues, dedupes, allowlist, claim + reply", async () => {
 
   resp = await worker.fetch(new Request("https://x/reply", {
     method: "POST", headers: auth,
-    body: JSON.stringify({ id: "m1", text: "老大好" }),
+    body: JSON.stringify({ id: "m1", text: "老大好", claim_token: claimed.messages[0].claim_token }),
   }), env, ctx);
   assert.equal(resp.status, 200);
   assert.equal(env.DB.messages.get("m1").status, "replied");
@@ -383,4 +464,254 @@ test("media download converts D1 blob array back to bytes", async () => {
   assert.deepEqual(
     [...new Uint8Array(await resp.arrayBuffer())],
     [0xff, 0xd8, 0xff, 0xe0]);
+});
+
+// --- Audit-fix regressions -------------------------------------------------
+
+function seedRow(env, over = {}) {
+  const row = {
+    id: "seed1", msg_id: "seed1", channel: "dingtalk", type: "text",
+    sender_staff_id: "staff-owner", conversation_id: "c1",
+    conversation_type: "1", text: "hi", payload_json: "{}",
+    status: "pending", created_at: Date.now(), claimed_at: null,
+    replied_at: null, error: null, attempts: 0, claim_token: null,
+    card_instance_id: null, media_ref: null, session_webhook: null,
+    session_expires_at: null, ...over,
+  };
+  env.DB.messages.set(row.id, row);
+  return row;
+}
+const authH = {
+  Authorization: "Bearer broker-token-test", "Content-Type": "application/json",
+};
+const api = (env, path, body) => worker.fetch(
+  new Request("https://x" + path, {
+    method: "POST", headers: authH, body: JSON.stringify(body || {}),
+  }), env, ctx);
+
+test("release counts attempts and dead-letters at max", async () => {
+  const env = makeEnv();
+  mockFetch(() => ({ accessToken: "at-1", expireIn: 7200 }));
+  seedRow(env, { status: "claimed", claimed_at: Date.now(), claim_token: "tok", attempts: 3 });
+  let resp = await api(env, "/queue/release", { id: "seed1", claim_token: "tok" });
+  let body = await resp.json();
+  assert.equal(body.status, "pending");
+  assert.equal(body.attempts, 4);
+  // Claim again, release once more: attempts hits 5 -> dead, no more claims.
+  body = await (await api(env, "/queue/claim", {})).json();
+  resp = await api(env, "/queue/release",
+    { id: "seed1", claim_token: body.messages[0].claim_token });
+  body = await resp.json();
+  assert.equal(body.status, "dead");
+  assert.equal(body.attempts, 5);
+  body = await (await api(env, "/queue/claim", {})).json();
+  assert.equal(body.messages.length, 0);
+});
+
+test("stale claim reclaim rotates token; old token cannot reply", async () => {
+  const env = makeEnv();
+  const calls = mockFetch((url) =>
+    url.includes("accessToken") ? { accessToken: "at-1", expireIn: 7200 } : {});
+  seedRow(env);
+  let body = await (await api(env, "/queue/claim", {})).json();
+  const oldToken = body.messages[0].claim_token;
+  assert.ok(oldToken);
+  // Lease expires; next claim reclaims (attempts+1) with a fresh token.
+  env.DB.messages.get("seed1").claimed_at = Date.now() - 11 * 60 * 1000;
+  body = await (await api(env, "/queue/claim", {})).json();
+  assert.equal(body.messages.length, 1);
+  assert.equal(body.messages[0].attempts, 1);
+  assert.notEqual(body.messages[0].claim_token, oldToken);
+  // Stale agent wakes up and tries to reply: rejected, nothing sent.
+  let resp = await api(env, "/reply", { id: "seed1", text: "stale", claim_token: oldToken });
+  assert.equal(resp.status, 409);
+  assert.ok(!calls.some((c) => String(c.url).includes("batchSend")));
+  // Extend renews lease for the current owner.
+  resp = await api(env, "/queue/extend",
+    { id: "seed1", claim_token: body.messages[0].claim_token });
+  assert.equal(resp.status, 200);
+  resp = await api(env, "/reply",
+    { id: "seed1", text: "fresh", claim_token: body.messages[0].claim_token });
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("seed1").status, "replied");
+});
+
+test("health reports counts, stale claimed, dead, version", async () => {
+  const env = makeEnv();
+  seedRow(env, { id: "a" });
+  seedRow(env, { id: "b", status: "claimed", claimed_at: Date.now() - 11 * 60 * 1000 });
+  seedRow(env, { id: "c", status: "dead", attempts: 5 });
+  const resp = await worker.fetch(new Request("https://x/health"), env, ctx);
+  const body = await resp.json();
+  assert.equal(body.pending, 1);
+  assert.equal(body.counts.claimed, 1);
+  assert.equal(body.stale_claimed, 1);
+  assert.equal(body.dead, 1);
+  assert.ok(body.version);
+});
+
+test("reply-file marks replied; mark_replied=false leaves claimed", async () => {
+  const env = makeEnv();
+  mockFetch((url) => {
+    if (url.includes("accessToken")) return { accessToken: "at-1", expireIn: 7200 };
+    if (url.includes("media/upload")) return { media_id: "mid1" };
+    return {};
+  });
+  seedRow(env, { status: "claimed", claimed_at: Date.now(), claim_token: "tok" });
+  const file = {
+    id: "seed1", filename: "a.txt", claim_token: "tok",
+    content_base64: Buffer.from("hello").toString("base64"),
+  };
+  let resp = await api(env, "/reply-file", { ...file, mark_replied: false });
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("seed1").status, "claimed");
+  resp = await api(env, "/reply-file", file);
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("seed1").status, "replied");
+  resp = await api(env, "/reply-file", file);
+  assert.equal(resp.status, 409);
+});
+
+test("claim waits for in-flight media, then claims with marker", async () => {
+  const env = makeEnv();
+  seedRow(env, { type: "picture", media_ref: "download:code1" });
+  let body = await (await api(env, "/queue/claim", {})).json();
+  assert.equal(body.messages.length, 0);
+  env.DB.messages.get("seed1").created_at = Date.now() - 31 * 1000;
+  body = await (await api(env, "/queue/claim", {})).json();
+  assert.equal(body.messages.length, 1);
+  assert.equal(body.messages[0].media_ref, "download:code1");
+});
+
+test("media download failure marks media_failed on the row", async () => {
+  const env = makeEnv();
+  mockFetch((url) => {
+    if (url.includes("accessToken")) return { accessToken: "at-1", expireIn: 7200 };
+    if (url.includes("messageFiles/download")) return { code: "bad", message: "expired" };
+    return {};
+  });
+  const headers = await signHeaders(env);
+  const resp = await worker.fetch(new Request("https://x/dingtalk/callback", {
+    method: "POST", headers,
+    body: JSON.stringify({
+      msgId: "pic1", msgtype: "picture", content: { downloadCode: "code1" },
+      senderStaffId: "staff-owner", conversationId: "c1", conversationType: "1",
+    }),
+  }), env, ctx);
+  assert.equal((await resp.json()).queued, true);
+  await Promise.all(ctx.pending || []);
+  const row = env.DB.messages.get("pic1");
+  assert.ok(row.media_ref.startsWith("media_failed:"), row.media_ref);
+  assert.ok(row.error.includes("media download failed"));
+  // Failed marker is resolved state: claim does not wait for it.
+  const body = await (await api(env, "/queue/claim", {})).json();
+  assert.equal(body.messages.length, 1);
+});
+
+test("sendText chunk failure falls back with remainder only", async () => {
+  const env = makeEnv();
+  let webhookCalls = 0;
+  const openApiTexts = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("oapi.dingtalk.com/robot/send")) {
+      webhookCalls++;
+      const data = webhookCalls === 1 ? { errcode: 0 } : { errcode: 310000 };
+      return new Response(JSON.stringify(data),
+        { headers: { "Content-Type": "application/json" } });
+    }
+    if (u.includes("accessToken")) {
+      return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }),
+        { headers: { "Content-Type": "application/json" } });
+    }
+    if (u.includes("batchSend")) {
+      openApiTexts.push(JSON.parse(JSON.parse(init.body).msgParam).content);
+      return new Response(JSON.stringify({ processQueryKey: "k" }),
+        { headers: { "Content-Type": "application/json" } });
+    }
+    return new Response(JSON.stringify({}),
+      { headers: { "Content-Type": "application/json" } });
+  };
+  seedRow(env, {
+    status: "claimed", claimed_at: Date.now(), claim_token: "tok",
+    session_webhook: "https://oapi.dingtalk.com/robot/send?access_token=x",
+    session_expires_at: Date.now() + 3600_000,
+  });
+  const text = "a".repeat(1800) + "b".repeat(1800) + "c".repeat(400);
+  const resp = await api(env, "/reply", { id: "seed1", text, claim_token: "tok" });
+  assert.equal(resp.status, 200);
+  assert.equal(webhookCalls, 2);
+  // Only chunks 2-3 via OpenAPI; chunk 1 already delivered by webhook.
+  assert.deepEqual(openApiTexts, ["b".repeat(1800), "c".repeat(400)]);
+});
+
+test("choiceCardData crowds: options listed in body, numbered buttons", () => {
+  const data = choiceCardData("选一个方案", [
+    { text: "把 CI 加到 PR 分支试跑并迭代到跑通", action: "ci" },
+    { text: "先不用 CI 照修正版手动跑测试", action: "manual" },
+    { text: "两个都不要先放着以后再说", action: "later" },
+  ]);
+  assert.ok(data.content.includes("1. 把 CI 加到 PR 分支试跑并迭代到跑通"));
+  const btns = JSON.parse(data.btns);
+  assert.deepEqual(btns.map((b) => b.text), ["1", "2", "3"]);
+  assert.equal(btns[0].event.params.params.action, "ci");
+  // Short confirm/cancel stays as-is.
+  const short = choiceCardData("确认吗", [
+    { text: "确认", action: "confirm" }, { text: "取消", action: "cancel" },
+  ]);
+  assert.deepEqual(JSON.parse(short.btns).map((b) => b.text), ["确认", "取消"]);
+});
+
+test("large picture (>1.5MB) chunked in D1 and reassembled", async () => {
+  const env = makeEnv();
+  const size = 1_600_000;
+  const bytes = new Uint8Array(size);
+  for (let i = 0; i < size; i++) bytes[i] = i % 251;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("accessToken")) {
+      return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }),
+        { headers: { "Content-Type": "application/json" } });
+    }
+    if (u.includes("messageFiles/download")) {
+      return new Response(JSON.stringify(
+        { downloadUrl: "https://api.dingtalk.com/media/big.jpg" }),
+        { headers: { "Content-Type": "application/json" } });
+    }
+    if (u.includes("/media/big.jpg")) {
+      return new Response(bytes, { headers: { "Content-Type": "image/jpeg" } });
+    }
+    return new Response(JSON.stringify({}),
+      { headers: { "Content-Type": "application/json" } });
+  };
+  const headers = await signHeaders(env);
+  const resp = await worker.fetch(new Request("https://x/dingtalk/callback", {
+    method: "POST", headers,
+    body: JSON.stringify({
+      msgId: "big1", msgtype: "picture", content: { downloadCode: "code1" },
+      senderStaffId: "staff-owner", conversationId: "c1", conversationType: "1",
+    }),
+  }), env, ctx);
+  assert.equal((await resp.json()).queued, true);
+  await Promise.all(ctx.pending || []);
+  const row = env.DB.messages.get("big1");
+  assert.ok(row.media_ref.startsWith("d1chunks:big1:1600000:"), row.media_ref);
+  assert.ok(env.DB.chunks.length >= 2);
+  const got = await worker.fetch(new Request("https://x/media/big1", {
+    headers: { Authorization: `Bearer ${env.BROKER_TOKEN}` },
+  }), env, ctx);
+  assert.equal(got.status, 200);
+  const back = new Uint8Array(await got.arrayBuffer());
+  assert.equal(back.length, size);
+  assert.equal(back[0], 0);
+  assert.equal(back[size - 1], (size - 1) % 251);
+});
+
+test("send rejects staff outside allowlist; signature window 5min", async () => {
+  const env = makeEnv();
+  mockFetch(() => ({ accessToken: "at-1", expireIn: 7200 }));
+  const resp = await api(env, "/send", { text: "hi", staff_id: "staff-other" });
+  assert.equal(resp.status, 403);
+  const old = await signHeaders(env, String(Date.now() - 10 * 60 * 1000));
+  assert.equal(await verifyRobotSignature(env, old.timestamp, old.sign), false);
 });
