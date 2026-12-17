@@ -1244,6 +1244,7 @@ async function handleReply(env, body, ctx) {
   const text = String(body.text || "");
   const buttons = Array.isArray(body.buttons) ? body.buttons : null;
   let channel;
+  let cardInstanceId = null;
   try {
     if ((row.channel || "dingtalk") === "telegram") {
       if (row.type === "card_callback" && row.card_instance_id) {
@@ -1259,12 +1260,15 @@ async function handleReply(env, body, ctx) {
           }).catch(() => {});
         }
       }
-      await sendTelegramText(env, row.conversation_id, text, buttons);
+      const sent = await sendTelegramText(env, row.conversation_id, text, buttons);
       channel = buttons && buttons.length ? "telegram_buttons" : "telegram";
+      if (buttons && buttons.length && sent && sent.message_id) {
+        cardInstanceId = `tg:${row.conversation_id}:${sent.message_id}`;
+      }
     } else if (buttons && buttons.length) {
       // Follow-up buttons always go on a fresh card: re-arming a clicked
       // card would make the dedupe drop the new clicks.
-      await createChoiceCard(env, row, text, buttons);
+      cardInstanceId = await createChoiceCard(env, row, text, buttons);
       channel = "choice_card";
     } else if (row.type === "card_callback" && row.card_instance_id &&
                String(row.card_instance_id).startsWith("choice")) {
@@ -1284,7 +1288,9 @@ async function handleReply(env, body, ctx) {
   ).bind(Date.now(), row.id).run();
   if (ctx && ctx.waitUntil) ctx.waitUntil(finishEmotion(env, row));
   else await finishEmotion(env, row);
-  return json({ ok: true, channel });
+  // card_instance_id lets the agent-side registry map a later button
+  // click back to this question (null when no buttons were sent).
+  return json({ ok: true, channel, card_instance_id: cardInstanceId });
 }
 
 async function handleReplyFile(env, body) {
@@ -1353,10 +1359,12 @@ async function handleSend(env, body) {
     if (!chatId) return json({ error: "no telegram chat_id configured" }, 503);
     try {
       const buttons = Array.isArray(body.buttons) ? body.buttons : null;
-      await sendTelegramText(env, chatId, String(body.text || ""), buttons);
+      const sent = await sendTelegramText(env, chatId, String(body.text || ""), buttons);
       return json({
         ok: true,
         channel: buttons && buttons.length ? "telegram_buttons" : "telegram",
+        card_instance_id: buttons && buttons.length && sent && sent.message_id
+          ? `tg:${chatId}:${sent.message_id}` : null,
       });
     } catch (err) {
       return json({ error: "send failed", detail: err.message }, 502);

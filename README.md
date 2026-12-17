@@ -163,6 +163,19 @@ routeKey——只设 `callbackType=HTTP` 不带 routeKey，点击不会被投递
    否决在单个工具调用执行中到达时，该调用结束后、下一步前生效，不是
    瞬间中断；已执行的不可逆步骤如实说明。并发上限 3，回复带上下文引用
    防乱序答非所问。示例 prompt 见 `examples/agent-prompt.md`。
+5. 上下文记忆（每批唤醒的是新 agent，靠文件接力，`examples/context_state.py`）：
+   - 滚动会话摘要 `conversation-summary.json`：调度员处理前读、处理后更新
+     （最近话题、未决问题、指代对象、近 12 轮要点，带锁自动限长），
+     用来解析「它/那个/登录状态」这类指代。
+   - 选择卡注册表 `card-registry.json`：`queue_poller.py send/reply` 带
+     `--buttons` 时自动登记（问题原文、选项 action 含义、`--card-task`
+     关联任务）；`claim` 时给按钮回调消息附 `card_context` 查回原文，
+     不再出现只看到 action 猜不到问题。Worker `/send`（钉钉）与新版
+     `/reply`、Telegram 路径返回 `card_instance_id` 精确登记；旧版
+     `/reply`/Telegram 不返回 id 时以 pending 键登记、按 action 兜底查
+     最近未点卡片。注册表保留 100 张/14 天。
+   - 任务上下文包：`task_state.py start --background/--goal/--constraints/
+     --cards`，`check/list` 输出完整上下文，新调度员无需原对话即可接手。
 
 ## Telegram 接入（可选，与钉钉共用队列）
 

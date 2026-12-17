@@ -140,6 +140,13 @@ description: 把钉钉机器人消息转发给一个 AI agent（Muse 或其它 a
      发送/删除）前必须复查状态并服从，后到否决优先于先前指令。并发
      上限建议 3，回复带上下文引用防乱序。边界：否决在单个工具调用中
      到达时调用结束后生效，已执行的不可逆步骤只能如实说明、无法撤销。
+   - 上下文记忆（`examples/context_state.py`，与 task_state 同目录部署）：
+     处理前读滚动摘要（`context_state.py summary`：话题/未决/指代对象/
+     近 12 轮），处理后 `summary-update` 写回；发选择卡带
+     `--card-task/--card-context` 自动登记注册表，按钮回调在 claim 输出
+     的 `card_context` 里查回问题原文与选项含义（查不到如实说，不要猜）；
+     长任务 `task_state.py start` 带 `--background/--goal/--constraints/
+     --cards` 上下文包。摘要/注册表带锁、限长（12 轮 / 100 卡 14 天）。
 4. 看门狗：定期查 `/health` 的 pending/stale_claimed/dead 与 version，异常主动通知人类
    （示例 `examples/watchdog-and-reminders.md`）。
 

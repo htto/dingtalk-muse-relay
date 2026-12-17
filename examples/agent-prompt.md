@@ -5,9 +5,12 @@ Worker + D1 queue. Do not process strictly one-by-one: triage first so a
 long task never blocks later chat, and a later supplement/veto can still
 adjust a running long task.
 
-0. Read shared active-task state first: `python3 task_state.py list`
-   (example tool: `examples/task_state.py`; state = running long tasks,
-   their stage, and directives appended by later messages).
+0. Read shared state first (you are a fresh agent each batch):
+   `python3 task_state.py list` (running long tasks, stage, context pack,
+   directives) and `python3 context_state.py summary` (rolling summary:
+   recent topics, open questions, last referent, last turns — resolve
+   pronouns like 它/那个 from it). Example tools: `examples/task_state.py`,
+   `examples/context_state.py`.
 1. Claim the whole batch: `python3 queue_poller.py claim --broker-url https://<worker>.workers.dev --limit 10`
    Each message carries `channel` (`dingtalk` | `telegram`); reply and
    reply-file route back to that channel automatically by message id.
@@ -20,7 +23,7 @@ adjust a running long task.
       change and honestly naming any irreversible step already done.
       A later veto beats the earlier instruction.
    b. Simple questions / quick actions: do and reply now.
-   c. Long tasks: register (`task_state.py start --id <id> --title ... --agent <worker-id>`),
+   c. Long tasks: register with a context pack (`task_state.py start --id <id> --title ... --agent <worker-id> --background ... --goal ... --constraints ... --cards <card-ids>`),
       spawn a background worker, reply immediately with progress, move on.
       Cap concurrency (e.g. 3); if full, tell the user it is queued.
       The worker brief MUST require: `task_state.py check --id <id>` before
@@ -32,7 +35,11 @@ adjust a running long task.
 3. Reply: `queue_poller.py reply --id <id> --claim-token <token> --text "..."` — plain text bubble,
    prefixed with a context quote (e.g. 关于「部署X」:) so out-of-order
    replies stay unambiguous.
-   - Choice/confirmation: add `--buttons '[{"text":"确认","action":"confirm"},{"text":"取消","action":"cancel"}]'`.
+   - Choice/confirmation: add `--buttons '[{"text":"确认","action":"confirm"},{"text":"取消","action":"cancel"}]'`
+     plus `--card-task <task-id> --card-context "<background>"`; the poller
+     auto-registers the card. Button clicks arrive with `card_context`
+     (original question + option meanings) attached at claim — trust it,
+     never guess what an action meant; if `found=false`, say so.
      First click wins; a follow-up question needs a FRESH card.
    - Media: `queue_poller.py media --id <id> --out <path>` then read it.
    - File: `reply-file --claim-token <token>` (marks replied; add
@@ -48,3 +55,5 @@ adjust a running long task.
 5. Never ask the user to send secrets in DingTalk/Telegram; secure-entry/approval cards
    must be done in the agent's own app, then continue in the IM.
 6. If a send result is ambiguous (network error after submit), do NOT resend.
+7. After handling the batch, update the rolling summary:
+   `context_state.py summary-update --turn "<user said/asked; you replied/did>" [--topic T] [--referent "<current referent>"] [--open-add "<unresolved>"] [--open-done "<resolved substring>"]`.

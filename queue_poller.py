@@ -50,6 +50,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import context_state  # rolling summary + card registry (same dir)
+except Exception:  # registry is best-effort, never block a reply
+    context_state = None
+
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 from dynamic_credentials import add_surrogate_to_request, read_json_response
 
@@ -116,6 +122,45 @@ def download_media(broker_url: str, msg_id: str, credential: str, out: str) -> d
     return {"ok": True, "path": out, "size": len(data)}
 
 
+def register_card(result: dict, text: str, buttons, channel: str,
+                  task: str = "", context: str = "") -> None:
+    """Record a sent choice card so a later button click can be mapped
+    back to the question/options. Worker /send (DingTalk) returns
+    card_instance_id; /reply and Telegram return it once the Worker
+    build with that field is deployed. Without an id the entry is
+    keyed pending:<ts>:<action> and found by action fallback."""
+    if not buttons or context_state is None:
+        return
+    try:
+        card_id = (result or {}).get("card_instance_id") or ""
+        reg = context_state.card_register(card_id, text, buttons,
+                                          task=task, channel=channel,
+                                          context=context)
+        result["card_registered"] = reg.get("key")
+    except Exception as exc:  # never fail the send over bookkeeping
+        result["card_register_error"] = str(exc)[:200]
+
+
+def enrich_claim(result: dict) -> dict:
+    """Attach card_context to claimed card_callback messages."""
+    if context_state is None:
+        return result
+    for msg in result.get("messages", []) or []:
+        if msg.get("type") != "card_callback":
+            continue
+        action = msg.get("action") or ""
+        if not action:
+            text = msg.get("text") or ""
+            action = text.split("action=", 1)[1].strip() if "action=" in text else ""
+        try:
+            hit = context_state.card_lookup(
+                msg.get("card_instance_id") or "", action)
+        except Exception:
+            hit = {"found": False}
+        msg["card_context"] = hit
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -140,6 +185,10 @@ def main() -> int:
                         "stale agent cannot act after lease reclaim")
     parser.add_argument("--then-text", action="store_true",
                         help="reply-file: do not mark replied, a text reply follows")
+    parser.add_argument("--card-task", default="",
+                        help="task id a choice card belongs to (registry)")
+    parser.add_argument("--card-context", default="",
+                        help="background note stored with the card registry")
     parser.add_argument("--webhook-url", help="telegram-setup webhook url "
                         "(default: <broker-url>/telegram/callback)")
     args = parser.parse_args()
@@ -148,8 +197,8 @@ def main() -> int:
     if args.command == "status":
         result = call(args.broker_url, "/queue/status", args.credential, method="GET")
     elif args.command == "claim":
-        result = call(args.broker_url, "/queue/claim", args.credential,
-                      {"limit": args.limit})
+        result = enrich_claim(call(args.broker_url, "/queue/claim",
+                                   args.credential, {"limit": args.limit}))
     elif args.command == "reply":
         payload = {"id": args.id, "text": args.text}
         if args.claim_token:
@@ -157,6 +206,9 @@ def main() -> int:
         if buttons:
             payload["buttons"] = buttons
         result = call(args.broker_url, "/reply", args.credential, payload)
+        register_card(result, args.text, buttons,
+                      result.get("channel", "dingtalk"),
+                      args.card_task, args.card_context)
     elif args.command == "reply-file":
         # Same guards as the old bridge: workspace-confined, size cap,
         # extension allowlist so config/secret files can never be sent.
@@ -194,6 +246,8 @@ def main() -> int:
         if buttons:
             payload["buttons"] = buttons
         result = call(args.broker_url, "/send", args.credential, payload)
+        register_card(result, args.text, buttons, args.channel,
+                      args.card_task, args.card_context)
     elif args.command == "telegram-setup":
         payload = {}
         if args.webhook_url:
