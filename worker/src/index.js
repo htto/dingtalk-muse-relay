@@ -1347,6 +1347,32 @@ async function handleReply(env, body, ctx) {
   return json({ ok: true, channel, card_instance_id: cardInstanceId });
 }
 
+// multipart/form-data assembled by hand: one memcpy into one buffer. The
+// runtime's FormData serialises through string concatenation and cost several
+// times the CPU on multi-MB files in measurement (relevant on the Workers
+// Free plan, 10ms CPU per request).
+function multipartBody(fields, fileField, filename, bytes) {
+  const boundary = "----dingtalkrelay" + crypto.randomUUID().replaceAll("-", "");
+  const enc = new TextEncoder();
+  let head = "";
+  for (const [k, v] of Object.entries(fields || {})) {
+    head += `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`;
+  }
+  const safe = String(filename).replace(/[\r\n"\\]/g, "_");
+  head += `--${boundary}\r\nContent-Disposition: form-data; name="${fileField}"; filename="${safe}"; ` +
+    `filename*=UTF-8''${encodeURIComponent(safe)}\r\nContent-Type: application/octet-stream\r\n\r\n`;
+  const h = enc.encode(head);
+  const t = enc.encode(`\r\n--${boundary}--\r\n`);
+  const body = new Uint8Array(h.length + bytes.length + t.length);
+  body.set(h, 0); body.set(bytes, h.length); body.set(t, h.length + bytes.length);
+  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+function replyFileMaxBytes(env) {
+  const n = Number(env.REPLY_FILE_MAX_BYTES);
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 20 * 1024 * 1024) : 20 * 1024 * 1024;
+}
+
 async function handleReplyFile(env, body) {
   const row = await getRow(env, String(body.id || ""));
   if (!row) return json({ error: "message not found" }, 404);
@@ -1356,41 +1382,66 @@ async function handleReplyFile(env, body) {
     return json({ error: "stale claim token; message was reclaimed" }, 409);
   }
   const filename = String(body.filename || "file");
-  const bytes = base64ToBytes(String(body.content_base64 || ""));
-  if (!bytes.length || bytes.length > 20 * 1024 * 1024) {
-    return json({ error: "file empty or over 20MB" }, 413);
-  }
+  let bytes;
+  try { bytes = base64ToBytes(String(body.content_base64 || "")); }
+  catch { return json({ error: "bad base64" }, 400); }
   // A file reply is a reply: mark the row replied (unless the caller
   // passes mark_replied=false because a text reply follows), otherwise
   // the message stays claimed, gets reclaimed, and is handled twice.
-  const markReplied = async () => {
-    if (body.mark_replied === false) return;
+  const markReplied = body.mark_replied !== false;
+  return sendReplyFile(env, row, filename, bytes, markReplied);
+}
+
+// POST /reply-file?id=<msg-id>&filename=<name>[&claim_token=..][&mark_replied=0]
+// with the raw bytes as the body (the poller's form): no base64, no JSON.
+async function handleReplyFileBinary(env, request) {
+  const url = new URL(request.url);
+  const q = url.searchParams;
+  const row = await getRow(env, String(q.get("id") || ""));
+  if (!row) return json({ error: "message not found" }, 404);
+  if (row.status === "replied") return json({ error: "already replied" }, 409);
+  if (row.status === "dead") return json({ error: "message dead-lettered" }, 409);
+  if (!claimTokenOk(row, { claim_token: q.get("claim_token") })) {
+    return json({ error: "stale claim token; message was reclaimed" }, 409);
+  }
+  const limit = replyFileMaxBytes(env);
+  if (Number(request.headers.get("content-length") || 0) > limit) {
+    return json({ error: "file over the size limit", limit }, 413);
+  }
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  return sendReplyFile(env, row, q.get("filename") || "file", bytes, q.get("mark_replied") !== "0");
+}
+
+async function sendReplyFile(env, row, filename, bytes, markReplied) {
+  const limit = replyFileMaxBytes(env);
+  if (!bytes.length || bytes.length > limit) {
+    return json({ error: "file empty or over the size limit", limit }, 413);
+  }
+  const mark = async () => {
+    if (!markReplied) return;
     await env.DB.prepare(
       "UPDATE messages SET status='replied', replied_at=?, error=NULL, claim_token=NULL WHERE id=?",
     ).bind(Date.now(), row.id).run();
   };
   if ((row.channel || "dingtalk") === "telegram") {
     if (!env.TELEGRAM_BOT_TOKEN) return json({ error: "telegram not configured" }, 503);
-    const tgForm = new FormData();
-    tgForm.append("chat_id", String(row.conversation_id));
-    tgForm.append("document", new Blob([bytes]), filename);
+    const { body, contentType } = multipartBody({ chat_id: String(row.conversation_id) }, "document", filename, bytes);
     const tgResp = await fetch(
       `${TELEGRAM_API}/bot${env.TELEGRAM_BOT_TOKEN}/sendDocument`,
-      { method: "POST", body: tgForm },
+      { method: "POST", body, headers: { "Content-Type": contentType } },
     );
     const tgData = await tgResp.json().catch(() => ({}));
     if (!tgResp.ok || tgData.ok === false) {
       return json({ error: "telegram sendDocument failed" }, 502);
     }
-    await markReplied();
+    await mark();
     return json({ ok: true, channel: "telegram_file" });
   }
   const token = await accessToken(env);
-  const form = new FormData();
-  form.append("media", new Blob([bytes]), filename);
+  const { body, contentType } = multipartBody({}, "media", filename, bytes);
   const up = await fetch(
     `https://oapi.dingtalk.com/media/upload?access_token=${encodeURIComponent(token)}&type=file`,
-    { method: "POST", body: form },
+    { method: "POST", body, headers: { "Content-Type": contentType } },
   );
   const upData = await up.json().catch(() => ({}));
   if (!upData.media_id) {
@@ -1402,7 +1453,7 @@ async function handleReplyFile(env, body) {
     fileName: filename,
     fileType: ext,
   });
-  await markReplied();
+  await mark();
   return json({ ok: true, channel: "openapi_file" });
 }
 
@@ -1469,6 +1520,9 @@ async function handleQueueApi(request, env, ctx, pathname) {
     return json({ ok: true, pending: counts.pending || 0, counts });
   }
   if (request.method !== "POST") return json({ error: "not found" }, 404);
+  if (pathname === "/reply-file" && !String(request.headers.get("content-type") || "").includes("application/json")) {
+    return handleReplyFileBinary(env, request);
+  }
   const body = await request.json().catch(() => ({}));
   switch (pathname) {
     case "/queue/claim":

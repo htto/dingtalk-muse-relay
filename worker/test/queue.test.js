@@ -228,13 +228,14 @@ class FakeD1 {
   }
 }
 
-function makeEnv() {
+function makeEnv(overrides = {}) {
   return {
     DINGTALK_CLIENT_ID: "ding-test",
     DINGTALK_CLIENT_SECRET: "secret-test",
     BROKER_TOKEN: "broker-token-test",
     ALLOWED_STAFF_IDS: "staff-owner",
     DB: new FakeD1(),
+    ...overrides,
   };
 }
 
@@ -826,4 +827,60 @@ test("reply {progress:true} acks without finishing: claimed + token kept, lease 
   resp = await api(env, "/reply", { id: "seed1", text: "done", claim_token: "tok" });
   assert.equal(resp.status, 200);
   assert.equal(env.DB.messages.get("seed1").status, "replied");
+});
+
+test("reply-file: raw binary body + query params (hand-built multipart); legacy JSON kept", async () => {
+  const env = makeEnv();
+  const calls = mockFetch((url) => {
+    const u = String(url);
+    if (u.includes("accessToken")) return { accessToken: "at-1", expireIn: 7200 };
+    if (u.includes("/media/upload")) return { media_id: "med-1" };
+    return { processQueryKey: "k" };
+  });
+  seedRow(env, { status: "claimed", claimed_at: Date.now(), claim_token: "tok" });
+  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const post = (query, body) => worker.fetch(new Request("https://x/reply-file?" + query, {
+    method: "POST", body, headers: { Authorization: "Bearer broker-token-test", "Content-Type": "application/octet-stream" },
+  }), env, ctx);
+  // mark_replied=0 (poller --then-text): file goes out, row stays claimed for the text reply
+  let resp = await post(new URLSearchParams({ id: "seed1", filename: "照片.pdf", claim_token: "tok", mark_replied: "0" }), bytes);
+  assert.equal(resp.status, 200);
+  assert.equal((await resp.json()).channel, "openapi_file");
+  const upload = calls.find((c) => String(c.url).includes("/media/upload"));
+  assert.match(upload.init.headers["Content-Type"], /^multipart\/form-data; boundary=/);
+  const wire = new TextDecoder().decode(new Uint8Array(upload.init.body));
+  assert.ok(wire.includes('name="media"; filename="照片.pdf"'));
+  assert.ok(wire.includes("filename*=UTF-8''" + encodeURIComponent("照片.pdf")));
+  assert.ok(calls.some((c) => String(c.url).includes("oToMessages/batchSend") && c.init.body.includes("sampleFile")));
+  assert.equal(env.DB.messages.get("seed1").status, "claimed");
+  // default: a file reply is a reply
+  resp = await post(new URLSearchParams({ id: "seed1", filename: "b.pdf", claim_token: "tok" }), bytes);
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("seed1").status, "replied");
+  assert.equal(env.DB.messages.get("seed1").claim_token, null);
+  // stale token is rejected on the binary path too
+  seedRow(env, { id: "s2", msg_id: "s2", status: "claimed", claimed_at: Date.now(), claim_token: "new" });
+  resp = await post(new URLSearchParams({ id: "s2", filename: "b.pdf", claim_token: "old" }), bytes);
+  assert.equal(resp.status, 409);
+  // legacy JSON form still works (same path, same cap)
+  resp = await api(env, "/reply-file", { id: "s2", filename: "c.pdf", claim_token: "new",
+    content_base64: Buffer.from(bytes).toString("base64") });
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("s2").status, "replied");
+});
+
+test("reply-file cap: REPLY_FILE_MAX_BYTES applies to both forms (413)", async () => {
+  const env = makeEnv({ REPLY_FILE_MAX_BYTES: "1000" });
+  mockFetch((url) => String(url).includes("accessToken") ? { accessToken: "at-1", expireIn: 7200 } : {});
+  seedRow(env, { status: "claimed", claimed_at: Date.now(), claim_token: "tok" });
+  let resp = await worker.fetch(new Request("https://x/reply-file?id=seed1&filename=a.pdf&claim_token=tok", {
+    method: "POST", body: new Uint8Array(1001),
+    headers: { Authorization: "Bearer broker-token-test", "Content-Type": "application/octet-stream" },
+  }), env, ctx);
+  assert.equal(resp.status, 413);
+  assert.equal((await resp.json()).limit, 1000);
+  resp = await api(env, "/reply-file", { id: "seed1", filename: "a.pdf", claim_token: "tok",
+    content_base64: Buffer.alloc(1001).toString("base64") });
+  assert.equal(resp.status, 413);
+  assert.equal(env.DB.messages.get("seed1").status, "claimed", "nothing sent, nothing marked");
 });
