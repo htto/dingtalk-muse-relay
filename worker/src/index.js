@@ -82,6 +82,11 @@ function mediaMaxBytes(env) {
 }
 const MEDIA_CHUNK_BYTES = 900_000; // media_chunks rows stay under the D1 cap
 const CARD_TTL_MS = 7 * 24 * 3600 * 1000; // choice-card click validity
+// Daily retention (Cron Trigger, see wrangler.toml [triggers]; also exposed
+// as POST /queue/cleanup for a manual run). D1 has no TTL and nothing else
+// ever deletes, so on the Free plan (5 GB total) inbound media alone fills
+// the database eventually.
+export const RETENTION_MS = 7 * 24 * 3600 * 1000;
 const EMOTIONS = {
   thinking: ["2659900", "🤔思考中"],
   done: ["133501", "👌搞定啦"],
@@ -110,6 +115,32 @@ function dbOrEmpty(err) {
   const s = schemaMismatch(err);
   if (s) throw new Error(s);
   return { results: [] };
+}
+
+// Only terminal rows go: replied/dead messages older than RETENTION_MS
+// (by replied_at, else created_at), media/chunks/cards older than that, and
+// expired session webhooks (capability URLs) regardless of age. In-flight
+// rows (pending/claimed/replying) and their media are never touched, however
+// old: a stuck row is something to investigate, not garbage.
+export async function cleanupOldData(env, nowMs = Date.now()) {
+  if (!env.DB) return { ok: true, skipped: "queue not configured" };
+  const cutoff = nowMs - RETENTION_MS;
+  const changes = async (sql, ...args) => {
+    const r = await env.DB.prepare(sql).bind(...args).run();
+    return (r.meta && r.meta.changes) || 0;
+  };
+  const inFlight = (alias) => `EXISTS (SELECT 1 FROM messages m WHERE m.id = ${alias}.message_id
+     AND m.status IN ('pending','claimed','replying'))`;
+  const deleted = {
+    messages: await changes("DELETE FROM messages WHERE status IN ('replied','dead') AND COALESCE(replied_at, created_at) < ?", cutoff),
+    media: await changes(`DELETE FROM media WHERE created_at < ? AND NOT ${inFlight("media")}`, cutoff),
+    media_chunks: await changes(`DELETE FROM media_chunks WHERE created_at < ? AND NOT ${inFlight("media_chunks")}`, cutoff),
+    cards: await changes("DELETE FROM cards WHERE created_at < ?", cutoff),
+  };
+  const webhooks_cleared = await changes(
+    "UPDATE messages SET session_webhook=NULL, session_expires_at=NULL WHERE session_webhook IS NOT NULL AND session_expires_at < ?",
+    nowMs);
+  return { ok: true, retention_days: RETENTION_MS / 86400000, deleted, webhooks_cleared };
 }
 
 function json(body, status = 200) {
@@ -1630,6 +1661,9 @@ async function handleQueueApi(request, env, ctx, pathname) {
       }
       return json({ ok: true, lease_ms: CLAIM_LEASE_MS });
     }
+    case "/queue/cleanup":
+      // Manual run of the daily retention job (same code path as the cron).
+      return json(await cleanupOldData(env));
     case "/queue/ack": {
       const row = await getRow(env, String(body.id || ""));
       if (!row) return json({ error: "message not found" }, 404);
@@ -1714,6 +1748,7 @@ export default {
     }
     const queuePaths = [
       "/queue/status", "/queue/claim", "/queue/release", "/queue/ack", "/queue/extend",
+      "/queue/cleanup",
       "/reply", "/reply-file", "/send",
       "/telegram/setup", "/telegram/webhook-info",
     ];
@@ -1798,5 +1833,8 @@ export default {
       }
     }
     return json({ error: "not found" }, 404);
+  },
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(cleanupOldData(env));
   },
 };
