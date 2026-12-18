@@ -37,18 +37,23 @@ Usage (run by Muse / hook / watchdog, not as a daemon):
 The BROKER_TOKEN never appears here: requests carry a connector
 surrogate that Muse swaps for the real token on the approved HTTPS
 request to the Worker host (same pattern as broker_helper.py).
+Worker 4xx/5xx answers are printed as JSON {"ok":false,"http_status":n,
+"error":...,"hint":...} on stdout with exit code 1, so the agent can read the
+reason and decide whether a retry is safe (409 = do not resend). reply-file
+is sent as a raw binary body (no base64/JSON on either side: the Worker's
+Free-plan CPU budget is 10ms per request).
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import socket
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
@@ -83,38 +88,75 @@ def http_error_detail(exc: urllib.error.HTTPError) -> str:
     return f"HTTP {exc.code}" + (f" {detail[:500]}" if detail else "")
 
 
-def call(broker_url: str, path: str, credential: str,
-         payload: dict | None = None, method: str = "POST") -> dict:
-    url = broker_url.rstrip("/") + path
+class BrokerError(Exception):
+    """Worker answered non-2xx, or the request never completed. `detail` is
+    http_error_detail() output; `hint` tells the agent whether retrying is
+    safe instead of leaving it to parse a traceback."""
+
+    def __init__(self, http_status: int, detail: str):
+        super().__init__(detail)
+        self.http_status = http_status
+        self.detail = detail
+
+
+def _hint(http_status: int) -> str:
+    return {
+        0: "request did not complete; if this was reply/send the result is unknown - run `status` before resending",
+        401: "BROKER_TOKEN / connector credential rejected - not retryable",
+        404: "not found / not ready / unavailable on the Worker (see error); media not stored => ask the sender to resend",
+        409: "already replied / not claimed / stale claim token / dead-lettered - do NOT resend; claim again if still pending",
+        413: "payload too large - shorten the text or split the file",
+        501: "feature not configured on the Worker (see README) - fall back to plain text",
+        502: "Worker/upstream (DingTalk/Telegram) failed; the message is back in `claimed` - release to retry later or reply with shorter text",
+    }.get(http_status, "inspect `error`; do not blindly retry")
+
+
+def _request(url: str, credential: str, payload=None, method: str = "POST"):
+    """Build and open the request; turn every failure into BrokerError."""
     host = urllib.parse.urlparse(url).hostname
-    data = json.dumps(payload or {}).encode("utf-8") if method == "POST" else None
+    # bytes payload => raw upload (reply-file); anything else => JSON body.
+    raw = isinstance(payload, (bytes, bytearray))
+    data = bytes(payload) if raw else (json.dumps(payload or {}).encode("utf-8") if method == "POST" else None)
     request = urllib.request.Request(url, data=data, method=method)
-    request.add_header("Content-Type", "application/json")
+    request.add_header("Content-Type", "application/octet-stream" if raw else "application/json")
     # Cloudflare rejects the default Python-urllib user agent with 403.
     request.add_header("User-Agent", "dingtalk-relay-queue-poller/1.0")
     add_surrogate_to_request(request, credential, allowed_hosts=[host])
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
-            return read_json_response(response)
+        return urllib.request.build_opener(NoRedirect()).open(request, timeout=60)
     except urllib.error.HTTPError as exc:
-        raise SystemExit(f"queue_poller {path}: {http_error_detail(exc)}") from None
+        try:
+            raise BrokerError(exc.code, http_error_detail(exc)) from None
+        finally:
+            exc.close()  # HTTPError wraps a live socket; release it
     except urllib.error.URLError as exc:
-        raise SystemExit(f"queue_poller {path}: network error {exc.reason}") from None
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise BrokerError(0, f"timeout after 60s, result unknown: {exc.reason}") from None
+        raise BrokerError(0, f"network error, request not sent: {exc.reason}") from None
+    except (TimeoutError, socket.timeout) as exc:
+        raise BrokerError(0, f"timeout after 60s, result unknown: {exc}") from None
+
+
+def post_raw(url: str, credential: str, body: bytes) -> dict:
+    """POST a raw binary body to a full URL (reply-file). `call()` takes a path
+    and a JSON payload; passing a full URL to it appends the path argument."""
+    with _request(url, credential, body, "POST") as response:
+        return read_json_response(response)
+
+
+def call(broker_url: str, path: str, credential: str,
+         payload: dict | None = None, method: str = "POST") -> dict:
+    with _request(broker_url.rstrip("/") + path, credential, payload, method) as response:
+        return read_json_response(response)
 
 
 def download_media(broker_url: str, msg_id: str, credential: str, out: str) -> dict:
     url = broker_url.rstrip("/") + "/media/" + urllib.parse.quote(msg_id, safe="")
-    host = urllib.parse.urlparse(url).hostname
-    request = urllib.request.Request(url, method="GET")
-    request.add_header("User-Agent", "dingtalk-relay-queue-poller/1.0")
-    add_surrogate_to_request(request, credential, allowed_hosts=[host])
-    try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as response:
+    with _request(url, credential, method="GET") as response:
+        try:
             data = response.read()
-    except urllib.error.HTTPError as exc:
-        raise SystemExit(f"queue_poller media: {http_error_detail(exc)}") from None
-    except urllib.error.URLError as exc:
-        raise SystemExit(f"queue_poller media: network error {exc.reason}") from None
+        except (TimeoutError, socket.timeout) as exc:
+            raise BrokerError(0, f"timeout while downloading media, nothing written: {exc}") from None
     if len(data) > 21 * 1024 * 1024:
         raise SystemExit("queue_poller media: over 21MB cap, not saved")
     with open(out, "wb") as fh:
@@ -174,6 +216,10 @@ def main() -> int:
     parser.add_argument("--text", default="")
     parser.add_argument("--buttons", help="JSON list of {text, action|url}")
     parser.add_argument("--limit", type=int, default=10)
+    parser.add_argument("--by-conversation", action="store_true",
+                        help="claim: take the whole oldest conversation instead of N oldest rows")
+    parser.add_argument("--progress", action="store_true",
+                        help="reply: progress update, not the final answer (message stays claimed)")
     parser.add_argument("--out")
     parser.add_argument("--file", help="local file path for reply-file")
     parser.add_argument("--channel", choices=["dingtalk", "telegram"],
@@ -193,23 +239,40 @@ def main() -> int:
                         "(default: <broker-url>/telegram/callback)")
     args = parser.parse_args()
 
+    try:
+        result = dispatch(args)
+    except BrokerError as exc:
+        print(json.dumps({"ok": False, "http_status": exc.http_status,
+                          "error": exc.detail, "hint": _hint(exc.http_status)},
+                         ensure_ascii=False))
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def dispatch(args) -> dict:
     buttons = json.loads(args.buttons) if args.buttons else None
     if args.command == "status":
-        result = call(args.broker_url, "/queue/status", args.credential, method="GET")
-    elif args.command == "claim":
-        result = enrich_claim(call(args.broker_url, "/queue/claim",
-                                   args.credential, {"limit": args.limit}))
-    elif args.command == "reply":
+        return call(args.broker_url, "/queue/status", args.credential, method="GET")
+    if args.command == "claim":
+        payload = {"limit": args.limit}
+        if args.by_conversation:
+            payload["by_conversation"] = True
+        return enrich_claim(call(args.broker_url, "/queue/claim", args.credential, payload))
+    if args.command == "reply":
         payload = {"id": args.id, "text": args.text}
         if args.claim_token:
             payload["claim_token"] = args.claim_token
         if buttons:
             payload["buttons"] = buttons
+        if args.progress:
+            payload["progress"] = True
         result = call(args.broker_url, "/reply", args.credential, payload)
         register_card(result, args.text, buttons,
                       result.get("channel", "dingtalk"),
                       args.card_task, args.card_context)
-    elif args.command == "reply-file":
+        return result
+    if args.command == "reply-file":
         # Same guards as the old bridge: workspace-confined, size cap,
         # extension allowlist so config/secret files can never be sent.
         root = os.path.realpath(os.path.expanduser("~/workspace"))
@@ -219,27 +282,27 @@ def main() -> int:
                    "rar", "txt", "md", "csv", "json", "png", "jpg", "jpeg", "gif"}
         if not path.startswith(root + os.sep) or ext not in allowed:
             raise SystemExit("reply-file: file must be under ~/workspace with an allowed extension")
+        if os.path.getsize(path) > 20 * 1024 * 1024:
+            raise SystemExit("reply-file: file empty or over 20MB")
         with open(path, "rb") as fh:
-            data = fh.read()
+            data = fh.read(20 * 1024 * 1024 + 1)
         if not data or len(data) > 20 * 1024 * 1024:
             raise SystemExit("reply-file: file empty or over 20MB")
-        payload = {
-            "id": args.id,
-            "filename": os.path.basename(path),
-            "content_base64": base64.b64encode(data).decode("ascii"),
-        }
+        # Raw body + query params (metadata in the URL, bytes as the body);
+        # the Worker caps it at REPLY_FILE_MAX_BYTES.
+        query = {"id": args.id or "", "filename": os.path.basename(path)}
         if args.claim_token:
-            payload["claim_token"] = args.claim_token
+            query["claim_token"] = args.claim_token
         if args.then_text:
-            payload["mark_replied"] = False
-        result = call(args.broker_url, "/reply-file", args.credential, payload)
-    elif args.command in ("release", "ack", "extend"):
+            query["mark_replied"] = "0"
+        url = args.broker_url.rstrip("/") + "/reply-file?" + urllib.parse.urlencode(query)
+        return post_raw(url, args.credential, data)
+    if args.command in ("release", "ack", "extend"):
         payload = {"id": args.id}
         if args.claim_token:
             payload["claim_token"] = args.claim_token
-        result = call(args.broker_url, f"/queue/{args.command}",
-                      args.credential, payload)
-    elif args.command == "send":
+        return call(args.broker_url, f"/queue/{args.command}", args.credential, payload)
+    if args.command == "send":
         payload = {"text": args.text, "channel": args.channel}
         if args.chat_id:
             payload["chat_id"] = args.chat_id
@@ -248,18 +311,15 @@ def main() -> int:
         result = call(args.broker_url, "/send", args.credential, payload)
         register_card(result, args.text, buttons, args.channel,
                       args.card_task, args.card_context)
-    elif args.command == "telegram-setup":
+        return result
+    if args.command == "telegram-setup":
         payload = {}
         if args.webhook_url:
             payload["url"] = args.webhook_url
-        result = call(args.broker_url, "/telegram/setup", args.credential, payload)
-    elif args.command == "telegram-webhook-info":
-        result = call(args.broker_url, "/telegram/webhook-info",
-                      args.credential, method="GET")
-    elif args.command == "media":
-        result = download_media(args.broker_url, args.id, args.credential, args.out)
-    print(json.dumps(result, ensure_ascii=False))
-    return 0
+        return call(args.broker_url, "/telegram/setup", args.credential, payload)
+    if args.command == "telegram-webhook-info":
+        return call(args.broker_url, "/telegram/webhook-info", args.credential, method="GET")
+    return download_media(args.broker_url, args.id, args.credential, args.out)  # media
 
 
 if __name__ == "__main__":
