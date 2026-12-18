@@ -69,10 +69,17 @@ const SESSION_WEBHOOK_HOSTS = new Set([
 ]);
 const CLAIM_LEASE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5; // releases + expired claims before dead-letter
+const BY_CONVERSATION_MAX = 50; // claim {by_conversation}: whole thread, capped here, never split
 const MEDIA_WAIT_MS = 30 * 1000; // claim waits this long for media download
 const WORKER_VERSION = "2026-12-18-claim-null";
 const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
 const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // larger inbound media: oversize marker
+// Both caps can be lowered per plan (env MEDIA_MAX_BYTES / REPLY_FILE_MAX_BYTES),
+// never raised past the hard cap; the Free plan's 10ms CPU budget is the reason.
+function mediaMaxBytes(env) {
+  const n = Number(env.MEDIA_MAX_BYTES);
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), MEDIA_MAX_BYTES) : MEDIA_MAX_BYTES;
+}
 const MEDIA_CHUNK_BYTES = 900_000; // media_chunks rows stay under the D1 cap
 const CARD_TTL_MS = 7 * 24 * 3600 * 1000; // choice-card click validity
 const EMOTIONS = {
@@ -82,6 +89,28 @@ const EMOTIONS = {
 
 let cachedAccessToken = null; // { value, expiresAtMs } per isolate, best effort
 let cardCallbackRegisteredFor = null; // routeKey@url registered this isolate
+
+// A Worker deployed against a D1 table that predates a column it references
+// fails every query with "no such column"; make that actionable (which
+// migrations exist) instead of a bare 500/502 that looks like a chat-platform
+// fault — or, on /health, a quiet all-zero count.
+export function schemaMismatch(err) {
+  const m = /no such (?:column|table): (\w+)/.exec(String((err && err.message) || ""));
+  return m ? `D1 schema is missing "${m[1]}": apply the pending file(s) in worker/migrations/ (002-attempts-claim-token, 003-media-chunks-cards, 004-add-msg-id) before deploying this Worker, or schema.sql for a fresh database` : null;
+}
+
+// D1 hiccups keep /health quiet (null => hook stays quiet); a schema mismatch
+// is persistent and must be visible, not swallowed.
+function dbOrNull(err) {
+  const s = schemaMismatch(err);
+  if (s) throw new Error(s);
+  return null;
+}
+function dbOrEmpty(err) {
+  const s = schemaMismatch(err);
+  if (s) throw new Error(s);
+  return { results: [] };
+}
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -926,55 +955,92 @@ async function storeMedia(env, msg) {
   }
   if (!resp.ok) throw new Error(`media download HTTP ${resp.status}`);
   const declared = Number(resp.headers.get("content-length") || 0);
-  if (declared > MEDIA_MAX_BYTES) {
+  if (declared > mediaMaxBytes(env)) {
     await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
       .bind(`oversize:${msg.download_code}:${declared}`, msg.id).run();
     return;
   }
-  // Stream with a hard cap instead of buffering an unbounded body.
-  const parts = [];
-  let total = 0;
-  const reader = resp.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > MEDIA_MAX_BYTES) {
-      await reader.cancel().catch(() => {});
-      await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
-        .bind(`oversize:${msg.download_code}:${total}`, msg.id).run();
-      return;
-    }
-    parts.push(value);
-  }
-  const buf = new Uint8Array(total);
-  let off = 0;
-  for (const part of parts) { buf.set(part, off); off += part.length; }
+  const maxBytes = mediaMaxBytes(env);
   const contentType = resp.headers.get("content-type") || "application/octet-stream";
-  if (buf.length <= MEDIA_INLINE_LIMIT) {
+  // Stream straight into MEDIA_CHUNK_BYTES pieces instead of buffering the
+  // whole body: no full-size alloc+copy (a 20MB concat is ~16ms of CPU on its
+  // own, over the Workers Free plan's 10ms per-request cap) and the peak
+  // buffer stays at one piece. A file that fits in one piece still lands in
+  // the legacy `media` row; larger ones go to media_chunks as they fill,
+  // with `size` = the declared total when known (0 until the final UPDATE
+  // otherwise), so GET /media/:id's integrity check rejects a download that
+  // was killed mid-way instead of serving a truncated file.
+  let piece = new Uint8Array(MEDIA_CHUNK_BYTES), pieceLen = 0, idx = 0, total = 0;
+  let multi = false;
+  const deletePieces = () => env.DB.prepare("DELETE FROM media_chunks WHERE message_id = ?")
+    .bind(msg.id).run();
+  const flush = async () => {
+    if (!multi) {
+      multi = true;
+      await deletePieces();
+    }
+    const bytes = pieceLen === piece.length ? piece : piece.slice(0, pieceLen);
+    await env.DB.prepare(
+      `INSERT INTO media_chunks
+         (message_id, idx, content_type, size, data, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).bind(msg.id, idx, idx === 0 ? contentType : null, declared, bytes, Date.now()).run();
+    idx += 1; pieceLen = 0;
+  };
+  const reader = resp.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        if (multi) await deletePieces();
+        await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
+          .bind(`oversize:${msg.download_code}:${total}`, msg.id).run();
+        return;
+      }
+      let off = 0;
+      while (off < value.length) {
+        const n = Math.min(value.length - off, piece.length - pieceLen);
+        piece.set(value.subarray(off, off + n), pieceLen);
+        pieceLen += n; off += n;
+        if (pieceLen === piece.length) {
+          await flush();
+          piece = new Uint8Array(MEDIA_CHUNK_BYTES);
+        }
+      }
+    }
+    if (declared && total !== declared) {
+      // The server promised more bytes than arrived: a truncated download
+      // must fail (storeMediaOrMarkFailed records it), never be stamped as
+      // complete.
+      throw new Error(`media truncated: declared ${declared}, received ${total}`);
+    }
+  } catch (err) {
+    // No orphan piece rows: anything written so far goes away, then the
+    // failure is recorded by the caller.
+    if (multi) await deletePieces().catch(() => {});
+    throw err;
+  }
+  if (!multi) {
     await env.DB.prepare(
       "INSERT OR REPLACE INTO media (message_id, content_type, size, data, created_at) VALUES (?, ?, ?, ?, ?)",
-    ).bind(msg.id, contentType, buf.length, buf, Date.now()).run();
-  } else {
-    await env.DB.prepare("DELETE FROM media_chunks WHERE message_id = ?")
-      .bind(msg.id).run();
-    let idx = 0;
-    for (let i = 0; i < buf.length; i += MEDIA_CHUNK_BYTES, idx++) {
-      await env.DB.prepare(
-        `INSERT INTO media_chunks
-           (message_id, idx, content_type, size, data, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).bind(msg.id, idx, idx === 0 ? contentType : null, buf.length,
-        buf.slice(i, i + MEDIA_CHUNK_BYTES), Date.now()).run();
-    }
-    // media_ref is only set after every chunk landed; a failure midway
-    // leaves the failure marker instead of a half-readable file.
+    ).bind(msg.id, contentType, pieceLen, piece.slice(0, pieceLen), Date.now()).run();
     await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
-      .bind(`d1chunks:${msg.id}:${buf.length}:${idx}`, msg.id).run();
+      .bind(`d1:${msg.id}`, msg.id).run();
     return;
   }
+  if (pieceLen) await flush();
+  if (total !== declared) {
+    // Total was unknown up front (chunked transfer): stamp it on every row.
+    await env.DB.prepare("UPDATE media_chunks SET size = ? WHERE message_id = ?")
+      .bind(total, msg.id).run();
+  }
+  // media_ref is only set after every chunk landed; a failure midway
+  // leaves the failure marker instead of a half-readable file.
   await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
-    .bind(`d1:${msg.id}`, msg.id).run();
+    .bind(`d1chunks:${msg.id}:${total}:${idx}`, msg.id).run();
 }
 
 // Media download runs in waitUntil after the callback response. A failure
@@ -1175,10 +1241,52 @@ async function handleClaim(env, body) {
   // Wait briefly for in-flight media downloads so the agent does not
   // claim a picture whose blob is not stored yet; after MEDIA_WAIT_MS
   // claim anyway (media_ref then shows download:/media_failed: state).
-  // media_ref IS NULL (plain text / card clicks) must pass immediately:
-  // without the explicit IS NULL guard, SQL three-valued logic makes
-  // NOT (NULL LIKE ... AND ...) evaluate to NULL, silently holding every
-  // text message for the full MEDIA_WAIT_MS.
+  if (body.by_conversation) {
+    // Take the whole oldest conversation in ONE statement, so two workers
+    // woken concurrently can never split a thread: the RETURNING rows are
+    // exactly the ones this call flipped. Every row of the batch gets the
+    // same fresh claim_token (a per-claim UUID): a stale agent from an
+    // earlier claim is still rejected, and the read-back fallback can select
+    // exactly our rows (claimed_at alone could collide within a millisecond).
+    // A conversation is never split by `limit`: the batch is capped at the
+    // hard maximum only, and anything left over is reported in `remaining`
+    // for an immediate follow-up claim by the same agent. Messages that
+    // arrive after the batch are new pending rows for the next wake, so a
+    // supplement/veto is never swallowed by the batch a long task was
+    // claimed in. The in-flight-media exclusion carries the same explicit
+    // `media_ref IS NULL` guard as the default path (SQL three-valued logic
+    // would otherwise hold every plain text message for MEDIA_WAIT_MS).
+    const claimable = `(media_ref IS NULL OR NOT ((media_ref LIKE 'download:%' OR media_ref LIKE 'tgfile:%') AND created_at > ?))`;
+    const batchToken = crypto.randomUUID();
+    const res = await env.DB.prepare(
+      `UPDATE messages SET status='claimed', claimed_at=?, claim_token=?
+       WHERE status='pending' AND id IN (
+         SELECT id FROM messages
+          WHERE status='pending' AND ${claimable}
+            AND COALESCE(conversation_id, '') = (
+              SELECT COALESCE(conversation_id, '') FROM messages
+               WHERE status='pending' AND ${claimable}
+               ORDER BY created_at ASC LIMIT 1)
+          ORDER BY created_at ASC LIMIT ?)
+       RETURNING *`,
+    ).bind(now, batchToken, now - MEDIA_WAIT_MS, now - MEDIA_WAIT_MS, BY_CONVERSATION_MAX).run();
+    let rows = (res.meta && res.meta.changes > 0 && res.results) ? res.results : [];
+    if (!rows.length && res.meta && res.meta.changes > 0) {
+      rows = (await env.DB.prepare(
+        "SELECT * FROM messages WHERE claim_token=? ORDER BY created_at ASC",
+      ).bind(batchToken).all()).results || [];
+    }
+    let remaining = 0;
+    if (rows.length) {
+      const conv = rows[0].conversation_id || "";
+      const left = await env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM messages WHERE status='pending' AND ${claimable}
+           AND COALESCE(conversation_id, '') = ?`,
+      ).bind(now - MEDIA_WAIT_MS, conv).first().catch(() => null);
+      remaining = left ? left.n : 0;
+    }
+    return { ok: true, by_conversation: true, messages: rows.map(publicRow), remaining };
+  }
   const { results } = await env.DB.prepare(
     `SELECT * FROM messages WHERE status='pending'
        AND (media_ref IS NULL
@@ -1229,6 +1337,12 @@ async function handleReply(env, body, ctx) {
   if (!claimTokenOk(row, body)) {
     return json({ error: "stale claim token; message was reclaimed" }, 409);
   }
+  // Request-shape errors before the reservation (a 400 must not leave the
+  // row in `replying`).
+  const progress = body.progress === true;
+  if (progress && Array.isArray(body.buttons) && body.buttons.length) {
+    return json({ error: "progress replies are text only" }, 400);
+  }
   // Reserve the reply atomically so two agents cannot both send.
   const reserved = await env.DB.prepare(
     "UPDATE messages SET status='replying' WHERE id=? AND status='claimed'",
@@ -1278,6 +1392,16 @@ async function handleReply(env, body, ctx) {
     ).bind(String(err.message).slice(0, 300), row.id).run().catch(() => {});
     return json({ error: "reply failed", detail: err.message }, 502);
   }
+  if (progress) {
+    // Progress update: the text went out, but the message goes back to
+    // `claimed` with its claim_token intact and the lease restarted, so a long
+    // task can ack immediately without being mistaken for finished (the
+    // thinking emoji stays; the final reply omits `progress`).
+    await env.DB.prepare(
+      "UPDATE messages SET status='claimed', claimed_at=? WHERE id=? AND status='replying'",
+    ).bind(Date.now(), row.id).run();
+    return json({ ok: true, channel, progress: true, card_instance_id: null });
+  }
   await env.DB.prepare(
     "UPDATE messages SET status='replied', replied_at=?, error=NULL, claim_token=NULL WHERE id=?",
   ).bind(Date.now(), row.id).run();
@@ -1286,6 +1410,32 @@ async function handleReply(env, body, ctx) {
   // card_instance_id lets the agent-side registry map a later button
   // click back to this question (null when no buttons were sent).
   return json({ ok: true, channel, card_instance_id: cardInstanceId });
+}
+
+// multipart/form-data assembled by hand: one memcpy into one buffer. The
+// runtime's FormData serialises through string concatenation and cost several
+// times the CPU on multi-MB files in measurement (relevant on the Workers
+// Free plan, 10ms CPU per request).
+function multipartBody(fields, fileField, filename, bytes) {
+  const boundary = "----dingtalkrelay" + crypto.randomUUID().replaceAll("-", "");
+  const enc = new TextEncoder();
+  let head = "";
+  for (const [k, v] of Object.entries(fields || {})) {
+    head += `--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`;
+  }
+  const safe = String(filename).replace(/[\r\n"\\]/g, "_");
+  head += `--${boundary}\r\nContent-Disposition: form-data; name="${fileField}"; filename="${safe}"; ` +
+    `filename*=UTF-8''${encodeURIComponent(safe)}\r\nContent-Type: application/octet-stream\r\n\r\n`;
+  const h = enc.encode(head);
+  const t = enc.encode(`\r\n--${boundary}--\r\n`);
+  const body = new Uint8Array(h.length + bytes.length + t.length);
+  body.set(h, 0); body.set(bytes, h.length); body.set(t, h.length + bytes.length);
+  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+function replyFileMaxBytes(env) {
+  const n = Number(env.REPLY_FILE_MAX_BYTES);
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 20 * 1024 * 1024) : 20 * 1024 * 1024;
 }
 
 async function handleReplyFile(env, body) {
@@ -1297,41 +1447,69 @@ async function handleReplyFile(env, body) {
     return json({ error: "stale claim token; message was reclaimed" }, 409);
   }
   const filename = String(body.filename || "file");
-  const bytes = base64ToBytes(String(body.content_base64 || ""));
-  if (!bytes.length || bytes.length > 20 * 1024 * 1024) {
-    return json({ error: "file empty or over 20MB" }, 413);
-  }
+  let bytes;
+  try { bytes = base64ToBytes(String(body.content_base64 || "")); }
+  catch { return json({ error: "bad base64" }, 400); }
   // A file reply is a reply: mark the row replied (unless the caller
   // passes mark_replied=false because a text reply follows), otherwise
   // the message stays claimed, gets reclaimed, and is handled twice.
-  const markReplied = async () => {
-    if (body.mark_replied === false) return;
+  const markReplied = body.mark_replied !== false;
+  return sendReplyFile(env, row, filename, bytes, markReplied);
+}
+
+// POST /reply-file?id=<msg-id>&filename=<name>[&mark_replied=0]  (X-Claim-Token header)
+// with the raw bytes as the body (the poller's form): no base64, no JSON.
+async function handleReplyFileBinary(env, request) {
+  const url = new URL(request.url);
+  const q = url.searchParams;
+  const row = await getRow(env, String(q.get("id") || ""));
+  if (!row) return json({ error: "message not found" }, 404);
+  if (row.status === "replied") return json({ error: "already replied" }, 409);
+  if (row.status === "dead") return json({ error: "message dead-lettered" }, 409);
+  // The claim token goes in a header (X-Claim-Token), not the URL: query
+  // strings end up in access logs. The query form is accepted for older pollers.
+  const claimToken = request.headers.get("x-claim-token") || q.get("claim_token");
+  if (!claimTokenOk(row, { claim_token: claimToken })) {
+    return json({ error: "stale claim token; message was reclaimed" }, 409);
+  }
+  const limit = replyFileMaxBytes(env);
+  if (Number(request.headers.get("content-length") || 0) > limit) {
+    return json({ error: "file over the size limit", limit }, 413);
+  }
+  const bytes = new Uint8Array(await request.arrayBuffer());
+  return sendReplyFile(env, row, q.get("filename") || "file", bytes, q.get("mark_replied") !== "0");
+}
+
+async function sendReplyFile(env, row, filename, bytes, markReplied) {
+  const limit = replyFileMaxBytes(env);
+  if (!bytes.length || bytes.length > limit) {
+    return json({ error: "file empty or over the size limit", limit }, 413);
+  }
+  const mark = async () => {
+    if (!markReplied) return;
     await env.DB.prepare(
       "UPDATE messages SET status='replied', replied_at=?, error=NULL, claim_token=NULL WHERE id=?",
     ).bind(Date.now(), row.id).run();
   };
   if ((row.channel || "dingtalk") === "telegram") {
     if (!env.TELEGRAM_BOT_TOKEN) return json({ error: "telegram not configured" }, 503);
-    const tgForm = new FormData();
-    tgForm.append("chat_id", String(row.conversation_id));
-    tgForm.append("document", new Blob([bytes]), filename);
+    const { body, contentType } = multipartBody({ chat_id: String(row.conversation_id) }, "document", filename, bytes);
     const tgResp = await fetch(
       `${TELEGRAM_API}/bot${env.TELEGRAM_BOT_TOKEN}/sendDocument`,
-      { method: "POST", body: tgForm },
+      { method: "POST", body, headers: { "Content-Type": contentType } },
     );
     const tgData = await tgResp.json().catch(() => ({}));
     if (!tgResp.ok || tgData.ok === false) {
       return json({ error: "telegram sendDocument failed" }, 502);
     }
-    await markReplied();
+    await mark();
     return json({ ok: true, channel: "telegram_file" });
   }
   const token = await accessToken(env);
-  const form = new FormData();
-  form.append("media", new Blob([bytes]), filename);
+  const { body, contentType } = multipartBody({}, "media", filename, bytes);
   const up = await fetch(
     `https://oapi.dingtalk.com/media/upload?access_token=${encodeURIComponent(token)}&type=file`,
-    { method: "POST", body: form },
+    { method: "POST", body, headers: { "Content-Type": contentType } },
   );
   const upData = await up.json().catch(() => ({}));
   if (!upData.media_id) {
@@ -1343,7 +1521,7 @@ async function handleReplyFile(env, body) {
     fileName: filename,
     fileType: ext,
   });
-  await markReplied();
+  await mark();
   return json({ ok: true, channel: "openapi_file" });
 }
 
@@ -1410,6 +1588,9 @@ async function handleQueueApi(request, env, ctx, pathname) {
     return json({ ok: true, pending: counts.pending || 0, counts });
   }
   if (request.method !== "POST") return json({ error: "not found" }, 404);
+  if (pathname === "/reply-file" && !String(request.headers.get("content-type") || "").includes("application/json")) {
+    return handleReplyFileBinary(env, request);
+  }
   const body = await request.json().catch(() => ({}));
   switch (pathname) {
     case "/queue/claim":
@@ -1480,16 +1661,22 @@ export default {
       let counts = null;
       let staleClaimed = null;
       if (env.DB) {
-        const { results } = await env.DB.prepare(
-          "SELECT status, COUNT(*) AS n FROM messages GROUP BY status",
-        ).all().catch(() => ({ results: [] }));
-        counts = {};
-        for (const r of results || []) counts[r.status] = r.n;
-        pending = counts.pending || 0;
-        const stale = await env.DB.prepare(
-          "SELECT COUNT(*) AS n FROM messages WHERE status IN ('claimed','replying') AND claimed_at < ?",
-        ).bind(Date.now() - CLAIM_LEASE_MS).first().catch(() => null);
-        staleClaimed = stale ? stale.n : null;
+        try {
+          const { results } = await env.DB.prepare(
+            "SELECT status, COUNT(*) AS n FROM messages GROUP BY status",
+          ).all().catch(dbOrEmpty);
+          counts = {};
+          for (const r of results || []) counts[r.status] = r.n;
+          pending = counts.pending || 0;
+          const stale = await env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM messages WHERE status IN ('claimed','replying') AND claimed_at < ?",
+          ).bind(Date.now() - CLAIM_LEASE_MS).first().catch(dbOrNull);
+          staleClaimed = stale ? stale.n : null;
+        } catch (err) {
+          const s = schemaMismatch(err);
+          if (s) return json({ error: "schema mismatch", detail: s }, 500);
+          console.error("health error:", err.message);
+        }
       }
       return json({
         ok: true,
@@ -1507,7 +1694,7 @@ export default {
         return await handleTelegramCallback(request, env, ctx);
       } catch (err) {
         console.error("telegram callback error:", err.message);
-        return json({ error: "callback failed" }, 500);
+        return json({ error: "callback failed", detail: schemaMismatch(err) || undefined }, 500);
       }
     }
     if (pathname === "/dingtalk/callback" && request.method === "GET") {
@@ -1522,7 +1709,7 @@ export default {
         return await handleCallback(request, env, ctx);
       } catch (err) {
         console.error("callback error:", err.message);
-        return json({ error: "callback failed" }, 500);
+        return json({ error: "callback failed", detail: schemaMismatch(err) || undefined }, 500);
       }
     }
     const queuePaths = [
@@ -1576,6 +1763,10 @@ export default {
             return json({ error: "media not found" }, 404);
           }
           const expectedSize = results[0].size;
+          if (!expectedSize) {
+            // Streamed download whose total was never stamped: not finished.
+            return json({ error: "media chunks incomplete" }, 502);
+          }
           const buf = new Uint8Array(expectedSize);
           let offset = 0;
           for (let i = 0; i < results.length; i++) {
@@ -1603,7 +1794,7 @@ export default {
         return await handleQueueApi(request, env, ctx, pathname);
       } catch (err) {
         console.error("queue api error:", err.message);
-        return json({ error: "request failed", detail: err.message }, 502);
+        return json({ error: "request failed", detail: schemaMismatch(err) || err.message }, 502);
       }
     }
     return json({ error: "not found" }, 404);

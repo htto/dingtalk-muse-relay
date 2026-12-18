@@ -74,6 +74,29 @@ class FakeD1 {
           }
           return { meta: { changes: 0 } };
         }
+        if (sql.includes("RETURNING *")) {
+          // claim {by_conversation}: a[0]=now a[1]=batch claim_token a[2]=grace a[4]=hard cap.
+          // Same faithful three-valued NULL semantics as the default path below.
+          const nullGuard = sql.includes("media_ref IS NULL");
+          const ok = (m) => {
+            if (m.status !== "pending") return false;
+            if (m.media_ref == null) return nullGuard || m.created_at <= a[2];
+            return !((m.media_ref.startsWith("download:") || m.media_ref.startsWith("tgfile:")) &&
+              m.created_at > a[2]);
+          };
+          const oldest = [...db.messages.values()].filter(ok).sort((x, y) => x.created_at - y.created_at)[0];
+          if (!oldest) return { meta: { changes: 0 } };
+          const conv = oldest.conversation_id || "";
+          const rows = [...db.messages.values()].filter((m) => ok(m) && (m.conversation_id || "") === conv)
+            .sort((x, y) => x.created_at - y.created_at).slice(0, a[4]);
+          for (const m of rows) { m.status = "claimed"; m.claimed_at = a[0]; m.claim_token = a[1]; }
+          return { meta: { changes: rows.length }, results: rows };
+        }
+        if (sql.includes("SET status='claimed', claimed_at=? WHERE id=? AND status='replying'")) {
+          const m = db.messages.get(a[1]);
+          if (!m || m.status !== "replying") return { meta: { changes: 0 } };
+          m.status = "claimed"; m.claimed_at = a[0]; return { meta: { changes: 1 } };   // progress reply
+        }
         if (sql.includes("SET status='claimed'")) {
           const m = db.messages.get(a[2]);
           if (m && m.status === "pending") {
@@ -119,6 +142,11 @@ class FakeD1 {
           });
           return { meta: { changes: 1 } };
         }
+        if (sql.startsWith("UPDATE media_chunks SET size")) {
+          // streamed download whose total was unknown up front: stamp every row
+          for (const c of db.chunks) if (c.message_id === a[1]) c.size = a[0];
+          return { meta: { changes: db.chunks.filter((c) => c.message_id === a[1]).length } };
+        }
         if (sql.startsWith("DELETE FROM media_chunks")) {
           db.chunks = db.chunks.filter((c) => c.message_id !== a[0]);
           return { meta: { changes: 1 } };
@@ -162,6 +190,16 @@ class FakeD1 {
             (m) => ["claimed", "replying"].includes(m.status) &&
               m.claimed_at < this.args[0]).length };
         }
+        if (sql.includes("COUNT(*)") && sql.includes("COALESCE(conversation_id, '') = ?")) {
+          // remaining rows of the thread just claimed (same claimable predicate)
+          const nullGuard = sql.includes("media_ref IS NULL");
+          return { n: [...db.messages.values()].filter((m) => {
+            if (m.status !== "pending" || (m.conversation_id || "") !== this.args[1]) return false;
+            if (m.media_ref == null) return nullGuard || m.created_at <= this.args[0];
+            return !((m.media_ref.startsWith("download:") || m.media_ref.startsWith("tgfile:")) &&
+              m.created_at > this.args[0]);
+          }).length };
+        }
         if (sql.includes("COUNT(*)")) {
           return { n: [...db.messages.values()].filter((m) => m.status === "pending").length };
         }
@@ -179,6 +217,10 @@ class FakeD1 {
           const counts = {};
           for (const m of db.messages.values()) counts[m.status] = (counts[m.status] || 0) + 1;
           return { results: Object.entries(counts).map(([status, n]) => ({ status, n })) };
+        }
+        if (sql.includes("FROM messages WHERE claim_token=?")) {
+          return { results: [...db.messages.values()].filter((m) => m.claim_token === this.args[0])
+            .sort((x, y) => x.created_at - y.created_at) };
         }
         const cutoff = this.args.length > 1 ? this.args[0] : 0;
         const limit = this.args.length > 1 ? this.args[1] : (this.args[0] || 10);
@@ -205,13 +247,14 @@ class FakeD1 {
   }
 }
 
-function makeEnv() {
+function makeEnv(overrides = {}) {
   return {
     DINGTALK_CLIENT_ID: "ding-test",
     DINGTALK_CLIENT_SECRET: "secret-test",
     BROKER_TOKEN: "broker-token-test",
     ALLOWED_STAFF_IDS: "staff-owner",
     DB: new FakeD1(),
+    ...overrides,
   };
 }
 
@@ -735,4 +778,296 @@ test("send rejects staff outside allowlist; signature window 5min", async () => 
   assert.equal(resp.status, 403);
   const old = await signHeaders(env, String(Date.now() - 10 * 60 * 1000));
   assert.equal(await verifyRobotSignature(env, old.timestamp, old.sign), false);
+});
+
+// --- dispatcher support: thread-affine claim, progress replies ---------------
+
+test("claim {by_conversation:true} takes the whole oldest thread, one batch per arrival", async () => {
+  const env = makeEnv();
+  mockFetch(() => ({ processQueryKey: "k" }));
+  // Interleaved arrivals from three conversations: A B A C A
+  let t = Date.now() - 60_000;
+  for (const [id, conv] of [["a1", "A"], ["b1", "B"], ["a2", "A"], ["c1", "C"], ["a3", "A"]]) {
+    seedRow(env, { id, msg_id: id, conversation_id: conv, created_at: t++ });
+  }
+  let body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.equal(body.by_conversation, true);
+  assert.deepEqual(body.messages.map((m) => m.id), ["a1", "a2", "a3"], "thread A whole, oldest first");
+  assert.equal(body.remaining, 0);
+  assert.equal(new Set(body.messages.map((m) => m.claim_token)).size, 1, "one batch token for the claim");
+  assert.ok(body.messages[0].claim_token, "token issued");
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["b1"]);
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["c1"]);
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages, []);
+  // A supplement/veto arriving AFTER the batch is a new pending row: the next
+  // wake claims exactly it, the running task's batch does not swallow it.
+  seedRow(env, { id: "a4", msg_id: "a4", conversation_id: "A", created_at: t++ });
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["a4"]);
+  // limit never splits a thread: 3 pending with limit 2 => all 3 in one batch
+  for (const [id, conv] of [["x1", "X"], ["x2", "X"], ["x3", "X"]]) {
+    seedRow(env, { id, msg_id: id, conversation_id: conv, created_at: t++ });
+  }
+  body = await (await api(env, "/queue/claim", { limit: 2, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["x1", "x2", "x3"], "whole thread despite limit");
+  assert.equal(body.remaining, 0);
+  // A fresh in-flight download in the oldest conversation is skipped exactly
+  // like the default path (and a fresh plain-text row is NOT held back).
+  seedRow(env, { id: "y0", msg_id: "y0", conversation_id: "Y", created_at: Date.now(), media_ref: "download:dc" });
+  seedRow(env, { id: "y1", msg_id: "y1", conversation_id: "Y", created_at: Date.now(), media_ref: null });
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["y1"], "fresh NULL media_ref text claimed at once, download held");
+  assert.equal(body.remaining, 0, "the held download is not counted as remaining");
+  // default path unchanged
+  body = await (await api(env, "/queue/claim", {})).json();
+  assert.deepEqual(body.messages, []);
+});
+
+test("claim {by_conversation:true}: fresh NULL media_ref text is not held for MEDIA_WAIT_MS", async () => {
+  // Regression for the SQL three-valued-logic bug fixed on the default path in
+  // 5160f90: NOT (NULL LIKE ... AND fresh) is NULL, so without the explicit
+  // IS NULL guard a plain text message was unclaimable for 30s on this path too.
+  const env = makeEnv();
+  mockFetch(() => ({ processQueryKey: "k" }));
+  seedRow(env, { id: "fresh-text", msg_id: "fresh-text", conversation_id: "c1",
+    created_at: Date.now() - 5_000, media_ref: null });
+  const body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["fresh-text"]);
+});
+
+test("reply {progress:true} acks without finishing: claimed + token kept, lease restarted, no 👌", async () => {
+  const env = makeEnv();
+  const calls = mockFetch((url) =>
+    url.includes("accessToken") ? { accessToken: "at-1", expireIn: 7200 } : { processQueryKey: "k" });
+  seedRow(env, { status: "claimed", claimed_at: Date.now() - 5 * 60 * 1000, claim_token: "tok" });
+  let resp = await api(env, "/reply", { id: "seed1", text: "收到，开始处理", progress: true, claim_token: "tok" });
+  assert.equal(resp.status, 200);
+  assert.equal((await resp.json()).progress, true);
+  await Promise.all(ctx.pending || []);
+  const row = env.DB.messages.get("seed1");
+  assert.equal(row.status, "claimed", "not finalised");
+  assert.equal(row.claim_token, "tok", "token kept for the final reply");
+  assert.ok(row.claimed_at > Date.now() - 60_000, "lease restarted");
+  assert.ok(calls.some((c) => String(c.url).includes("oToMessages/batchSend")), "text went out");
+  assert.ok(!calls.some((c) => String(c.url).includes("/robot/emotion/")), "thinking emoji stays, no done yet");
+  // progress with buttons is a request-shape error and leaves the row untouched
+  resp = await api(env, "/reply", { id: "seed1", text: "x", progress: true, claim_token: "tok",
+    buttons: [{ text: "ok", action: "ok" }] });
+  assert.equal(resp.status, 400);
+  assert.equal(env.DB.messages.get("seed1").status, "claimed");
+  // the final reply with the same token closes it
+  resp = await api(env, "/reply", { id: "seed1", text: "done", claim_token: "tok" });
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("seed1").status, "replied");
+});
+
+test("reply-file: raw binary body + query params (hand-built multipart); legacy JSON kept", async () => {
+  const env = makeEnv();
+  const calls = mockFetch((url) => {
+    const u = String(url);
+    if (u.includes("accessToken")) return { accessToken: "at-1", expireIn: 7200 };
+    if (u.includes("/media/upload")) return { media_id: "med-1" };
+    return { processQueryKey: "k" };
+  });
+  seedRow(env, { status: "claimed", claimed_at: Date.now(), claim_token: "tok" });
+  const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  // The claim token travels in a header (X-Claim-Token); the query form is the
+  // deprecated fallback.
+  const post = (query, body, token) => worker.fetch(new Request("https://x/reply-file?" + query, {
+    method: "POST", body,
+    headers: { Authorization: "Bearer broker-token-test", "Content-Type": "application/octet-stream",
+      ...(token ? { "X-Claim-Token": token } : {}) },
+  }), env, ctx);
+  // mark_replied=0 (poller --then-text): file goes out, row stays claimed for the text reply
+  let resp = await post(new URLSearchParams({ id: "seed1", filename: "照片.pdf", mark_replied: "0" }), bytes, "tok");
+  assert.ok(!String(calls[0].url).includes("tok="), "token not in any URL the Worker fetches");
+  assert.equal(resp.status, 200);
+  assert.equal((await resp.json()).channel, "openapi_file");
+  const upload = calls.find((c) => String(c.url).includes("/media/upload"));
+  assert.match(upload.init.headers["Content-Type"], /^multipart\/form-data; boundary=/);
+  const wire = new TextDecoder().decode(new Uint8Array(upload.init.body));
+  assert.ok(wire.includes('name="media"; filename="照片.pdf"'));
+  assert.ok(wire.includes("filename*=UTF-8''" + encodeURIComponent("照片.pdf")));
+  assert.ok(calls.some((c) => String(c.url).includes("oToMessages/batchSend") && c.init.body.includes("sampleFile")));
+  assert.equal(env.DB.messages.get("seed1").status, "claimed");
+  // default: a file reply is a reply
+  resp = await post(new URLSearchParams({ id: "seed1", filename: "b.pdf" }), bytes, "tok");
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("seed1").status, "replied");
+  assert.equal(env.DB.messages.get("seed1").claim_token, null);
+  // stale token (header) is rejected on the binary path too; missing token as well
+  seedRow(env, { id: "s2", msg_id: "s2", status: "claimed", claimed_at: Date.now(), claim_token: "new" });
+  resp = await post(new URLSearchParams({ id: "s2", filename: "b.pdf" }), bytes, "old");
+  assert.equal(resp.status, 409);
+  resp = await post(new URLSearchParams({ id: "s2", filename: "b.pdf" }), bytes);
+  assert.equal(resp.status, 409);
+  // deprecated query form still accepted for older pollers
+  resp = await post(new URLSearchParams({ id: "s2", filename: "b.pdf", claim_token: "new" }), bytes);
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("s2").status, "replied");
+  seedRow(env, { id: "s3", msg_id: "s3", status: "claimed", claimed_at: Date.now(), claim_token: "new" });
+  env.DB.messages.get("s2").status = "claimed"; env.DB.messages.get("s2").claim_token = "new";
+  // legacy JSON form still works (same path, same cap)
+  resp = await api(env, "/reply-file", { id: "s2", filename: "c.pdf", claim_token: "new",
+    content_base64: Buffer.from(bytes).toString("base64") });
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("s2").status, "replied");
+  assert.equal(env.DB.messages.get("s3").status, "claimed", "untouched");
+});
+
+test("reply-file cap: REPLY_FILE_MAX_BYTES applies to both forms (413)", async () => {
+  const env = makeEnv({ REPLY_FILE_MAX_BYTES: "1000" });
+  mockFetch((url) => String(url).includes("accessToken") ? { accessToken: "at-1", expireIn: 7200 } : {});
+  seedRow(env, { status: "claimed", claimed_at: Date.now(), claim_token: "tok" });
+  let resp = await worker.fetch(new Request("https://x/reply-file?id=seed1&filename=a.pdf&claim_token=tok", {
+    method: "POST", body: new Uint8Array(1001),
+    headers: { Authorization: "Bearer broker-token-test", "Content-Type": "application/octet-stream" },
+  }), env, ctx);
+  assert.equal(resp.status, 413);
+  assert.equal((await resp.json()).limit, 1000);
+  resp = await api(env, "/reply-file", { id: "seed1", filename: "a.pdf", claim_token: "tok",
+    content_base64: Buffer.alloc(1001).toString("base64") });
+  assert.equal(resp.status, 413);
+  assert.equal(env.DB.messages.get("seed1").status, "claimed", "nothing sent, nothing marked");
+});
+
+test("inbound media streams into pieces; a download killed mid-way is never served truncated", async () => {
+  const env = makeEnv();
+  // 2.5MB delivered in 64KB reads; record how many pieces exist mid-stream.
+  let midStreamPieces = null;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("accessToken")) return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }), { headers: { "Content-Type": "application/json" } });
+    if (u.includes("messageFiles/download")) return new Response(JSON.stringify({ downloadUrl: "https://api.dingtalk.com/media/big.jpg" }), { headers: { "Content-Type": "application/json" } });
+    if (u.includes("/media/big.jpg")) {
+      const size = 2_500_000;
+      let sent = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (sent >= size) { controller.close(); return; }
+          const n = Math.min(64 * 1024, size - sent);
+          controller.enqueue(new Uint8Array(n));
+          sent += n;
+          if (sent >= 1_000_000 && midStreamPieces === null) midStreamPieces = env.DB.chunks.length;
+        },
+      });
+      return new Response(stream, { headers: { "Content-Type": "image/jpeg" } }); // no content-length
+    }
+    return new Response(JSON.stringify({}), { headers: { "Content-Type": "application/json" } });
+  };
+  const headers = await signHeaders(env);
+  await worker.fetch(new Request("https://x/dingtalk/callback", { method: "POST", headers,
+    body: JSON.stringify({ msgId: "big1", msgtype: "picture", content: { downloadCode: "code1" },
+      senderStaffId: "staff-owner", conversationId: "c1", conversationType: "1" }) }), env, ctx);
+  await Promise.all(ctx.pending || []);
+  const row = env.DB.messages.get("big1");
+  assert.ok(row.media_ref.startsWith("d1chunks:big1:2500000:"), row.media_ref);
+  assert.ok(midStreamPieces >= 1, "pieces are written while the download is still running, not buffered whole");
+  assert.ok(env.DB.chunks.every((c) => c.size === 2_500_000), "total stamped on every row afterwards");
+  let resp = await worker.fetch(new Request("https://x/media/big1", { headers: { Authorization: `Bearer ${env.BROKER_TOKEN}` } }), env, ctx);
+  assert.equal((await resp.arrayBuffer()).byteLength, 2_500_000);
+  // Killed mid-way: some pieces, total never stamped, media_ref still the code.
+  env.DB.chunks.push({ message_id: "half1", idx: 0, content_type: "image/jpeg", size: 0, data: new Uint8Array(900_000), created_at: Date.now() });
+  seedRow(env, { id: "half1", msg_id: "half1", media_ref: "download:code2", created_at: Date.now() - 60_000 });
+  resp = await worker.fetch(new Request("https://x/media/half1", { headers: { Authorization: `Bearer ${env.BROKER_TOKEN}` } }), env, ctx);
+  assert.equal(resp.status, 502, "not a truncated 200");
+  assert.equal((await resp.json()).error, "media chunks incomplete");
+});
+
+test("inbound media cap: MEDIA_MAX_BYTES lower than the constant => oversize marker, nothing stored", async () => {
+  const env = makeEnv({ MEDIA_MAX_BYTES: "1000000" });
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("accessToken")) return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }), { headers: { "Content-Type": "application/json" } });
+    if (u.includes("messageFiles/download")) return new Response(JSON.stringify({ downloadUrl: "https://api.dingtalk.com/media/big.jpg" }), { headers: { "Content-Type": "application/json" } });
+    if (u.includes("/media/big.jpg")) return new Response(new Uint8Array(1_100_000), { headers: { "Content-Type": "image/jpeg" } });
+    return new Response(JSON.stringify({}), { headers: { "Content-Type": "application/json" } });
+  };
+  const headers = await signHeaders(env);
+  await worker.fetch(new Request("https://x/dingtalk/callback", { method: "POST", headers,
+    body: JSON.stringify({ msgId: "big2", msgtype: "picture", content: { downloadCode: "code3" },
+      senderStaffId: "staff-owner", conversationId: "c1", conversationType: "1" }) }), env, ctx);
+  await Promise.all(ctx.pending || []);
+  assert.match(env.DB.messages.get("big2").media_ref, /^oversize:code3:/);
+  assert.equal(env.DB.chunks.length, 0, "pieces written before the cap hit are removed");
+  assert.equal(env.DB.media.size, 0);
+});
+
+test("streamed media: a truncated or failed download leaves no orphan pieces and is marked failed", async () => {
+  const post = async (env, msgId) => {
+    const headers = await signHeaders(env);
+    await worker.fetch(new Request("https://x/dingtalk/callback", { method: "POST", headers,
+      body: JSON.stringify({ msgId, msgtype: "picture", content: { downloadCode: "dc" },
+        senderStaffId: "staff-owner", conversationId: "c1", conversationType: "1" }) }), env, ctx);
+    await Promise.all(ctx.pending || []);
+  };
+  const stub = (download) => async (url) => {
+    const u = String(url);
+    if (u.includes("accessToken")) return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }), { headers: { "Content-Type": "application/json" } });
+    if (u.includes("messageFiles/download")) return new Response(JSON.stringify({ downloadUrl: "https://api.dingtalk.com/media/x.jpg" }), { headers: { "Content-Type": "application/json" } });
+    return download();
+  };
+  // 1) content-length promises 2MB, the stream ends after 1.2MB (truncated)
+  let env = makeEnv();
+  globalThis.fetch = stub(async () => {
+    let sent = 0;
+    const stream = new ReadableStream({ pull(c) {
+      if (sent >= 1_200_000) { c.close(); return; }
+      c.enqueue(new Uint8Array(64 * 1024)); sent += 64 * 1024;
+    } });
+    return new Response(stream, { headers: { "Content-Type": "image/jpeg", "Content-Length": "2000000" } });
+  });
+  await post(env, "trunc1");
+  assert.match(env.DB.messages.get("trunc1").media_ref, /^media_failed:.*truncated/);
+  // (the stream reader prefetches, so the received count is 1.2MB-ish; what
+  // matters is that it is below the declared size and the download failed)
+  const m = /received (\d+)/.exec(env.DB.messages.get("trunc1").error);
+  assert.ok(m && Number(m[1]) < 2_000_000, env.DB.messages.get("trunc1").error);
+  assert.equal(env.DB.chunks.length, 0, "pieces written before the mismatch are removed");
+  // 2) the stream errors mid-way after a full piece was written
+  env = makeEnv();
+  globalThis.fetch = stub(async () => {
+    let sent = 0;
+    const stream = new ReadableStream({ pull(c) {
+      if (sent >= 1_000_000) { c.error(new Error("connection reset")); return; }
+      c.enqueue(new Uint8Array(64 * 1024)); sent += 64 * 1024;
+    } });
+    return new Response(stream, { headers: { "Content-Type": "image/jpeg" } });
+  });
+  await post(env, "fail1");
+  assert.match(env.DB.messages.get("fail1").media_ref, /^media_failed:/);
+  assert.equal(env.DB.chunks.length, 0, "no orphan piece rows after a failure");
+  assert.equal(env.DB.media.size, 0);
+});
+
+test("schema mismatch (missing column) is reported with the migrations to run, not as a chat-platform fault", async () => {
+  const env = makeEnv();
+  const real = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    if (/FROM messages|INTO messages/.test(sql)) throw new Error("D1_ERROR: no such table: messages: SQLITE_ERROR");
+    return real(sql);
+  };
+  // /health would otherwise report a quiet all-zero count
+  let resp = await worker.fetch(new Request("https://x/health"), env, ctx);
+  assert.equal(resp.status, 500);
+  let body = await resp.json();
+  assert.equal(body.error, "schema mismatch");
+  assert.match(body.detail, /missing "messages".*migrations\//);
+  resp = await api(env, "/queue/claim", {});
+  assert.equal(resp.status, 502);
+  assert.match((await resp.json()).detail, /migrations\/ .*schema\.sql/);
+  // a column only the queue API references is reported there, by name
+  const env2 = makeEnv();
+  const real2 = env2.DB.prepare.bind(env2.DB);
+  env2.DB.prepare = (sql) => {
+    if (/claim_token/.test(sql)) throw new Error("D1_ERROR: no such column: claim_token: SQLITE_ERROR");
+    return real2(sql);
+  };
+  resp = await api(env2, "/queue/claim", {});
+  assert.equal(resp.status, 502);
+  assert.match((await resp.json()).detail, /missing "claim_token".*002-attempts-claim-token/);
+  assert.equal((await worker.fetch(new Request("https://x/health"), env2, ctx)).status, 200, "health queries do not reference the column");
 });

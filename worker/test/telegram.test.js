@@ -119,6 +119,10 @@ class FakeD1 {
           });
           return { meta: { changes: 1 } };
         }
+        if (sql.startsWith("UPDATE media_chunks SET size")) {
+          for (const c of db.chunks) if (c.message_id === a[1]) c.size = a[0];
+          return { meta: { changes: db.chunks.filter((c) => c.message_id === a[1]).length } };
+        }
         if (sql.startsWith("DELETE FROM media_chunks")) {
           db.chunks = db.chunks.filter((c) => c.message_id !== a[0]);
           return { meta: { changes: 1 } };

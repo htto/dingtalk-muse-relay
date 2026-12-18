@@ -19,6 +19,10 @@ workers_dev = true
 # CARD_CALLBACK_TYPE = "HTTP"
 # CARD_CALLBACK_URL = "https://<your-domain>/dingtalk/callback"
 # CARD_CALLBACK_ROUTE_KEY = "muse-choice-card"
+# Size caps (bytes), default 20MB each; on the Workers Free plan (10ms CPU per
+# request) keep both at 5MB:
+# MEDIA_MAX_BYTES = "5242880"
+# REPLY_FILE_MAX_BYTES = "5242880"
 
 # Secrets are NOT stored here. Set them with:
 #   npx wrangler secret put DINGTALK_CLIENT_ID
