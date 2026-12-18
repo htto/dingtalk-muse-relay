@@ -69,6 +69,7 @@ const SESSION_WEBHOOK_HOSTS = new Set([
 ]);
 const CLAIM_LEASE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5; // releases + expired claims before dead-letter
+const BY_CONVERSATION_MAX = 50; // claim {by_conversation}: whole thread, capped here, never split
 const MEDIA_WAIT_MS = 30 * 1000; // claim waits this long for media download
 const WORKER_VERSION = "2026-12-18-claim-null";
 const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
@@ -1175,10 +1176,52 @@ async function handleClaim(env, body) {
   // Wait briefly for in-flight media downloads so the agent does not
   // claim a picture whose blob is not stored yet; after MEDIA_WAIT_MS
   // claim anyway (media_ref then shows download:/media_failed: state).
-  // media_ref IS NULL (plain text / card clicks) must pass immediately:
-  // without the explicit IS NULL guard, SQL three-valued logic makes
-  // NOT (NULL LIKE ... AND ...) evaluate to NULL, silently holding every
-  // text message for the full MEDIA_WAIT_MS.
+  if (body.by_conversation) {
+    // Take the whole oldest conversation in ONE statement, so two workers
+    // woken concurrently can never split a thread: the RETURNING rows are
+    // exactly the ones this call flipped. Every row of the batch gets the
+    // same fresh claim_token (a per-claim UUID): a stale agent from an
+    // earlier claim is still rejected, and the read-back fallback can select
+    // exactly our rows (claimed_at alone could collide within a millisecond).
+    // A conversation is never split by `limit`: the batch is capped at the
+    // hard maximum only, and anything left over is reported in `remaining`
+    // for an immediate follow-up claim by the same agent. Messages that
+    // arrive after the batch are new pending rows for the next wake, so a
+    // supplement/veto is never swallowed by the batch a long task was
+    // claimed in. The in-flight-media exclusion carries the same explicit
+    // `media_ref IS NULL` guard as the default path (SQL three-valued logic
+    // would otherwise hold every plain text message for MEDIA_WAIT_MS).
+    const claimable = `(media_ref IS NULL OR NOT ((media_ref LIKE 'download:%' OR media_ref LIKE 'tgfile:%') AND created_at > ?))`;
+    const batchToken = crypto.randomUUID();
+    const res = await env.DB.prepare(
+      `UPDATE messages SET status='claimed', claimed_at=?, claim_token=?
+       WHERE status='pending' AND id IN (
+         SELECT id FROM messages
+          WHERE status='pending' AND ${claimable}
+            AND COALESCE(conversation_id, '') = (
+              SELECT COALESCE(conversation_id, '') FROM messages
+               WHERE status='pending' AND ${claimable}
+               ORDER BY created_at ASC LIMIT 1)
+          ORDER BY created_at ASC LIMIT ?)
+       RETURNING *`,
+    ).bind(now, batchToken, now - MEDIA_WAIT_MS, now - MEDIA_WAIT_MS, BY_CONVERSATION_MAX).run();
+    let rows = (res.meta && res.meta.changes > 0 && res.results) ? res.results : [];
+    if (!rows.length && res.meta && res.meta.changes > 0) {
+      rows = (await env.DB.prepare(
+        "SELECT * FROM messages WHERE claim_token=? ORDER BY created_at ASC",
+      ).bind(batchToken).all()).results || [];
+    }
+    let remaining = 0;
+    if (rows.length) {
+      const conv = rows[0].conversation_id || "";
+      const left = await env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM messages WHERE status='pending' AND ${claimable}
+           AND COALESCE(conversation_id, '') = ?`,
+      ).bind(now - MEDIA_WAIT_MS, conv).first().catch(() => null);
+      remaining = left ? left.n : 0;
+    }
+    return { ok: true, by_conversation: true, messages: rows.map(publicRow), remaining };
+  }
   const { results } = await env.DB.prepare(
     `SELECT * FROM messages WHERE status='pending'
        AND (media_ref IS NULL
@@ -1229,6 +1272,12 @@ async function handleReply(env, body, ctx) {
   if (!claimTokenOk(row, body)) {
     return json({ error: "stale claim token; message was reclaimed" }, 409);
   }
+  // Request-shape errors before the reservation (a 400 must not leave the
+  // row in `replying`).
+  const progress = body.progress === true;
+  if (progress && Array.isArray(body.buttons) && body.buttons.length) {
+    return json({ error: "progress replies are text only" }, 400);
+  }
   // Reserve the reply atomically so two agents cannot both send.
   const reserved = await env.DB.prepare(
     "UPDATE messages SET status='replying' WHERE id=? AND status='claimed'",
@@ -1277,6 +1326,16 @@ async function handleReply(env, body, ctx) {
       "UPDATE messages SET status='claimed', error=? WHERE id=? AND status='replying'",
     ).bind(String(err.message).slice(0, 300), row.id).run().catch(() => {});
     return json({ error: "reply failed", detail: err.message }, 502);
+  }
+  if (progress) {
+    // Progress update: the text went out, but the message goes back to
+    // `claimed` with its claim_token intact and the lease restarted, so a long
+    // task can ack immediately without being mistaken for finished (the
+    // thinking emoji stays; the final reply omits `progress`).
+    await env.DB.prepare(
+      "UPDATE messages SET status='claimed', claimed_at=? WHERE id=? AND status='replying'",
+    ).bind(Date.now(), row.id).run();
+    return json({ ok: true, channel, progress: true, card_instance_id: null });
   }
   await env.DB.prepare(
     "UPDATE messages SET status='replied', replied_at=?, error=NULL, claim_token=NULL WHERE id=?",

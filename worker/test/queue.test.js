@@ -74,6 +74,25 @@ class FakeD1 {
           }
           return { meta: { changes: 0 } };
         }
+        if (sql.includes("RETURNING *")) {
+          // claim {by_conversation}: a[0]=now a[1]=grace a[2]=grace a[3]=limit
+          const ok = (m) => m.status === "pending" && !(
+            (String(m.media_ref || "").startsWith("download:") ||
+             String(m.media_ref || "").startsWith("tgfile:")) && m.created_at > a[1]);
+          const oldest = [...db.messages.values()].filter(ok).sort((x, y) => x.created_at - y.created_at)[0];
+          if (!oldest) return { meta: { changes: 0 } };
+          const conv = oldest.conversation_id || "";
+          const rows = [...db.messages.values()].filter((m) => ok(m) && (m.conversation_id || "") === conv)
+            .sort((x, y) => x.created_at - y.created_at).slice(0, a[3]);
+          let n = 0;
+          for (const m of rows) { m.status = "claimed"; m.claimed_at = a[0]; m.claim_token = crypto.randomUUID(); n++; }
+          return { meta: { changes: n }, results: rows };
+        }
+        if (sql.includes("SET status='claimed', claimed_at=? WHERE id=? AND status='replying'")) {
+          const m = db.messages.get(a[1]);
+          if (!m || m.status !== "replying") return { meta: { changes: 0 } };
+          m.status = "claimed"; m.claimed_at = a[0]; return { meta: { changes: 1 } };   // progress reply
+        }
         if (sql.includes("SET status='claimed'")) {
           const m = db.messages.get(a[2]);
           if (m && m.status === "pending") {
@@ -179,6 +198,10 @@ class FakeD1 {
           const counts = {};
           for (const m of db.messages.values()) counts[m.status] = (counts[m.status] || 0) + 1;
           return { results: Object.entries(counts).map(([status, n]) => ({ status, n })) };
+        }
+        if (sql.includes("status='claimed' AND claimed_at=?")) {
+          return { results: [...db.messages.values()].filter((m) => m.status === "claimed" && m.claimed_at === this.args[0])
+            .sort((x, y) => x.created_at - y.created_at).slice(0, this.args[1]) };
         }
         const cutoff = this.args.length > 1 ? this.args[0] : 0;
         const limit = this.args.length > 1 ? this.args[1] : (this.args[0] || 10);
@@ -735,4 +758,72 @@ test("send rejects staff outside allowlist; signature window 5min", async () => 
   assert.equal(resp.status, 403);
   const old = await signHeaders(env, String(Date.now() - 10 * 60 * 1000));
   assert.equal(await verifyRobotSignature(env, old.timestamp, old.sign), false);
+});
+
+// --- dispatcher support: thread-affine claim, progress replies ---------------
+
+test("claim {by_conversation:true} takes the whole oldest thread, one batch per arrival", async () => {
+  const env = makeEnv();
+  mockFetch(() => ({ processQueryKey: "k" }));
+  // Interleaved arrivals from three conversations: A B A C A
+  let t = Date.now() - 60_000;
+  for (const [id, conv] of [["a1", "A"], ["b1", "B"], ["a2", "A"], ["c1", "C"], ["a3", "A"]]) {
+    seedRow(env, { id, msg_id: id, conversation_id: conv, created_at: t++ });
+  }
+  let body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.equal(body.by_conversation, true);
+  assert.deepEqual(body.messages.map((m) => m.id), ["a1", "a2", "a3"], "thread A whole, oldest first");
+  assert.equal(new Set(body.messages.map((m) => m.claim_token)).size, 3, "each row gets its own claim_token");
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["b1"]);
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["c1"]);
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages, []);
+  // A supplement/veto arriving AFTER the batch is a new pending row: the next
+  // wake claims exactly it, the running task's batch does not swallow it.
+  seedRow(env, { id: "a4", msg_id: "a4", conversation_id: "A", created_at: t++ });
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["a4"]);
+  // The limit applies within the thread; a fresh in-flight download in the
+  // oldest conversation is skipped exactly like the default path.
+  for (const [id, conv] of [["x1", "X"], ["x2", "X"], ["x3", "X"], ["y1", "Y"]]) {
+    seedRow(env, { id, msg_id: id, conversation_id: conv, created_at: t++ });
+  }
+  body = await (await api(env, "/queue/claim", { limit: 2, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["x1", "x2"]);
+  seedRow(env, { id: "y0", msg_id: "y0", conversation_id: "Y", created_at: Date.now(), media_ref: "download:dc" });
+  body = await (await api(env, "/queue/claim", { limit: 2, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["x3"], "fresh download: row not handed out");
+  body = await (await api(env, "/queue/claim", { limit: 10, by_conversation: true })).json();
+  assert.deepEqual(body.messages.map((m) => m.id), ["y1"]);
+  // default path unchanged
+  body = await (await api(env, "/queue/claim", {})).json();
+  assert.deepEqual(body.messages, []);
+});
+
+test("reply {progress:true} acks without finishing: claimed + token kept, lease restarted, no 👌", async () => {
+  const env = makeEnv();
+  const calls = mockFetch((url) =>
+    url.includes("accessToken") ? { accessToken: "at-1", expireIn: 7200 } : { processQueryKey: "k" });
+  seedRow(env, { status: "claimed", claimed_at: Date.now() - 5 * 60 * 1000, claim_token: "tok" });
+  let resp = await api(env, "/reply", { id: "seed1", text: "收到，开始处理", progress: true, claim_token: "tok" });
+  assert.equal(resp.status, 200);
+  assert.equal((await resp.json()).progress, true);
+  await Promise.all(ctx.pending || []);
+  const row = env.DB.messages.get("seed1");
+  assert.equal(row.status, "claimed", "not finalised");
+  assert.equal(row.claim_token, "tok", "token kept for the final reply");
+  assert.ok(row.claimed_at > Date.now() - 60_000, "lease restarted");
+  assert.ok(calls.some((c) => String(c.url).includes("oToMessages/batchSend")), "text went out");
+  assert.ok(!calls.some((c) => String(c.url).includes("/robot/emotion/")), "thinking emoji stays, no done yet");
+  // progress with buttons is a request-shape error and leaves the row untouched
+  resp = await api(env, "/reply", { id: "seed1", text: "x", progress: true, claim_token: "tok",
+    buttons: [{ text: "ok", action: "ok" }] });
+  assert.equal(resp.status, 400);
+  assert.equal(env.DB.messages.get("seed1").status, "claimed");
+  // the final reply with the same token closes it
+  resp = await api(env, "/reply", { id: "seed1", text: "done", claim_token: "tok" });
+  assert.equal(resp.status, 200);
+  assert.equal(env.DB.messages.get("seed1").status, "replied");
 });
