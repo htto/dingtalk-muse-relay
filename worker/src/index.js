@@ -71,7 +71,7 @@ const CLAIM_LEASE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5; // releases + expired claims before dead-letter
 const BY_CONVERSATION_MAX = 50; // claim {by_conversation}: whole thread, capped here, never split
 const MEDIA_WAIT_MS = 30 * 1000; // claim waits this long for media download
-const WORKER_VERSION = "2026-12-18-pr2-merged";
+const WORKER_VERSION = "2026-12-18-media-no-allowlist";
 const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
 const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // larger inbound media: oversize marker
 // Both caps can be lowered per plan (env MEDIA_MAX_BYTES / REPLY_FILE_MAX_BYTES),
@@ -949,6 +949,30 @@ async function insertMessage(env, msg, payload) {
   return result.meta && result.meta.changes > 0;
 }
 
+// No media host allowlist: the download URL is minted by DingTalk's /
+// Telegram's own API from a downloadCode that only arrived via the
+// signature-checked, sender-allowlisted callback, and the platforms serve
+// media from rotating CDN/OSS hosts that an allowlist keeps missing. Keep
+// only anti-abuse basics: https, no localhost/internal names, no
+// private/reserved IP literals (redirects are rejected below too).
+function isBlockedMediaHost(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") ||
+      host.endsWith(".local") || host.endsWith(".internal")) return true;
+  if (host.includes(":")) { // IPv6 literal
+    return host === "::" || host === "::1" ||
+      /^f[cd]/.test(host) || /^fe[89ab]/.test(host) ||
+      host.startsWith("::ffff:");
+  }
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 0 || a === 10 || a === 127 || a >= 240 ||
+    (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 198 && (b === 18 || b === 19)) ||
+    (a === 100 && b >= 64 && b <= 127);
+}
+
 async function storeMedia(env, msg) {
   // Download inbound media promptly: downloadCode expires. Up to
   // MEDIA_INLINE_LIMIT is one D1 blob; up to MEDIA_MAX_BYTES is split
@@ -971,14 +995,8 @@ async function storeMedia(env, msg) {
     downloadUrl = data.downloadUrl;
   }
   const parsed = new URL(downloadUrl);
-  const extraHosts = new Set(String(env.MEDIA_DOWNLOAD_HOSTS || "")
-    .split(",").map((h) => h.trim()).filter(Boolean));
-  const hostOk = parsed.hostname === "api.telegram.org" ||
-    parsed.hostname === "dingtalk.com" ||
-    parsed.hostname.endsWith(".dingtalk.com") ||
-    extraHosts.has(parsed.hostname);
-  if (parsed.protocol !== "https:" || !hostOk) {
-    throw new Error(`media host not allowlisted: ${parsed.hostname}`);
+  if (parsed.protocol !== "https:" || isBlockedMediaHost(parsed.hostname)) {
+    throw new Error(`media download URL rejected: ${parsed.protocol}//${parsed.hostname}`);
   }
   const resp = await fetch(downloadUrl, { redirect: "manual" });
   if (resp.status >= 300 && resp.status < 400) {

@@ -766,6 +766,49 @@ test("choiceCardData: buttons always show full text, never bare numbers", () => 
   assert.deepEqual(JSON.parse(short.btns).map((b) => b.text), ["确认", "取消"]);
 });
 
+test("media: no host allowlist, but private hosts rejected", async () => {
+  // downloadUrl comes from DingTalk's API for an allowlisted sender; its
+  // OSS/CDN host must not need allowlisting. Private/reserved hosts and
+  // non-https still fail closed.
+  for (const [id, downloadUrl, ok] of [
+    ["oss1", "https://wukong-file-im.example-oss.aliyuncs.com/pic.jpg", true],
+    ["priv1", "https://192.168.1.1/pic.jpg", false],
+    ["plain1", "http://cdn.example.com/pic.jpg", false],
+  ]) {
+    const env = makeEnv();
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("accessToken")) {
+        return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }),
+          { headers: { "Content-Type": "application/json" } });
+      }
+      if (u.includes("messageFiles/download")) {
+        return new Response(JSON.stringify({ downloadUrl }),
+          { headers: { "Content-Type": "application/json" } });
+      }
+      if (u.includes("pic.jpg")) {
+        return new Response(new Uint8Array([1, 2, 3]),
+          { headers: { "Content-Type": "image/jpeg" } });
+      }
+      return new Response(JSON.stringify({}),
+        { headers: { "Content-Type": "application/json" } });
+    };
+    const headers = await signHeaders(env);
+    const resp = await worker.fetch(new Request("https://x/dingtalk/callback", {
+      method: "POST", headers,
+      body: JSON.stringify({
+        msgId: id, msgtype: "picture", content: { downloadCode: "code1" },
+        senderStaffId: "staff-owner", conversationId: "c1", conversationType: "1",
+      }),
+    }), env, ctx);
+    assert.equal((await resp.json()).queued, true);
+    await Promise.all(ctx.pending || []);
+    const ref = env.DB.messages.get(id).media_ref;
+    if (ok) assert.ok(!ref.startsWith("media_failed:"), ref);
+    else assert.ok(ref.startsWith("media_failed:"), ref);
+  }
+});
+
 test("large picture (>1.5MB) chunked in D1 and reassembled", async () => {
   const env = makeEnv();
   const size = 1_600_000;

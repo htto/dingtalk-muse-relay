@@ -41,7 +41,9 @@ crons = ["17 3 * * *"]
 # BEFORE deploying newer code (001 channel, 002 attempts/claim_token,
 # 003 media_chunks/card bounds).
 # Optional vars: ALLOWED_CONVERSATION_IDS (group ids /send may target;
-# enforced when set), MEDIA_DOWNLOAD_HOSTS (extra exact media hosts).
+# enforced when set). Media downloads have no host allowlist (the URL is
+# minted by DingTalk/Telegram from an allowlisted sender's downloadCode);
+# only https + non-private hosts are enforced.
 # or in the Cloudflare dashboard: Worker -> Settings -> Variables and Secrets.
 # ALLOWED_STAFF_IDS may also be set as a Secret if you prefer not to
 # expose the staff id in plain vars. CALLBACK_TOKEN / CALLBACK_AES_KEY

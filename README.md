@@ -52,7 +52,10 @@ Worker 用机器人 OpenAPI（或未过期的 sessionWebhook）把回复发回�
 4. 图片/语音/视频/文件消息：Worker 趁 downloadCode 未过期先把媒体下载下来，
    ≤1.5MB 存入 D1 单行；1.5–20MB 分片存 `media_chunks`（下载时重组）；
    超 20MB 只留 oversize 标记。下载失败在 `media_ref` 留 `media_failed:` 标记，
-   claim 会等媒体下载落定（最多 30 秒）再领取。
+   claim 会等媒体下载落定（最多 30 秒）再领取。下载地址是钉钉/Telegram
+   接口凭 downloadCode 现场换的、发送者已过 allowlist，所以不对媒体
+   域名再加白名单（平台 CDN/OSS 域名会轮换）；只强制 https、拒绝
+   localhost/内网/保留地址和重定向。
 5. Muse 侧 hook 发现 pending > 0，唤醒 Muse，用 `queue_poller.py claim`
    领取消息（状态变 `claimed` 并发 `claim_token`；10 分钟未回复自动回队列，
    token 轮换使旧 agent 的迟到回复被拒 409，防重复；长任务用 `extend` 续租）。
