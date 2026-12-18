@@ -285,7 +285,8 @@ def dispatch(args) -> dict:
         path = os.path.realpath(os.path.expanduser(args.file or ""))
         ext = path.rsplit(".", 1)[-1].lower() if "." in os.path.basename(path) else ""
         allowed = {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip",
-                   "rar", "txt", "md", "csv", "json", "png", "jpg", "jpeg", "gif"}
+                   "rar", "txt", "md", "csv", "json", "png", "jpg", "jpeg", "gif",
+                   "webp", "bmp", "mp3", "wav", "mp4", "mov"}
         if not path.startswith(root + os.sep) or ext not in allowed:
             raise SystemExit("reply-file: file must be under ~/workspace with an allowed extension")
         if os.path.getsize(path) > 20 * 1024 * 1024:

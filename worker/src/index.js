@@ -71,7 +71,7 @@ const CLAIM_LEASE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5; // releases + expired claims before dead-letter
 const BY_CONVERSATION_MAX = 50; // claim {by_conversation}: whole thread, capped here, never split
 const MEDIA_WAIT_MS = 30 * 1000; // claim waits this long for media download
-const WORKER_VERSION = "2026-12-18-media-no-allowlist";
+const WORKER_VERSION = "2026-12-18-similar-audit";
 const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
 const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // larger inbound media: oversize marker
 // Both caps can be lowered per plan (env MEDIA_MAX_BYTES / REPLY_FILE_MAX_BYTES),
@@ -611,12 +611,20 @@ function extractText(payload) {
   return "";
 }
 
-function extractDownloadCode(payload) {
+function extractDownloadCodes(payload) {
+  // A richText message can carry several images/files; taking only the
+  // first downloadCode silently dropped the rest (same class of loss as
+  // the old media host allowlist). Return them all, in order, deduped.
   const content = payload.content || {};
-  if (content.downloadCode) return content.downloadCode;
+  const codes = [];
+  if (content.downloadCode) codes.push(content.downloadCode);
   const items = content.richText || [];
-  for (const item of items) if (item.downloadCode) return item.downloadCode;
-  return null;
+  for (const item of items) {
+    if (item.downloadCode && !codes.includes(item.downloadCode)) {
+      codes.push(item.downloadCode);
+    }
+  }
+  return codes;
 }
 
 export function normalizePayload(payload) {
@@ -667,11 +675,22 @@ export function normalizePayload(payload) {
     };
   }
   const type = payload.msgtype || payload.messageType || "text";
-  const downloadCode = extractDownloadCode(payload);
+  const downloadCodes = extractDownloadCodes(payload);
+  const downloadCode = downloadCodes[0] || null;
   let text = extractText(payload);
   if (!text && downloadCode) {
     const label = { picture: "图片", audio: "语音", video: "视频", file: "文件" }[type] || "媒体";
     text = `[${label}消息]`;
+  }
+  if (downloadCodes.length > 1) {
+    // Extra attachments are queued as sibling rows (handleCallback);
+    // say so on the main row so the count is never a surprise.
+    text = `${text} [共${downloadCodes.length}个附件]`.trim();
+  }
+  if (!text) {
+    // Unknown/unsupported msgtype: never queue a silent blank the agent
+    // cannot tell apart from an empty message.
+    text = `[未支持的消息类型: ${type}]`;
   }
   return {
     channel: "dingtalk",
@@ -687,6 +706,7 @@ export function normalizePayload(payload) {
     session_webhook: payload.sessionWebhook || null,
     session_expires_at: payload.sessionWebhookExpiredTime || null,
     download_code: downloadCode,
+    download_codes: downloadCodes,
   };
 }
 
@@ -752,11 +772,26 @@ export function normalizeTelegramUpdate(update) {
   } else if (m.video) {
     type = "video";
     fileId = m.video.file_id;
+  } else if (m.animation) {
+    type = "video";
+    fileId = m.animation.file_id;
+  } else if (m.video_note) {
+    type = "video";
+    fileId = m.video_note.file_id;
+  } else if (m.sticker) {
+    type = "picture";
+    fileId = m.sticker.file_id;
   }
   let text = String(m.text || m.caption || "").trim();
   if (!text && fileId) {
     const label = { picture: "图片", audio: "语音", video: "视频", file: "文件" }[type] || "媒体";
     text = `[${label}消息]`;
+  }
+  if (!text) {
+    // Location/contact/poll/etc.: label it instead of queueing a blank.
+    const kind = ["location", "contact", "poll", "dice", "venue", "game"]
+      .find((k) => m[k]) || "unknown";
+    text = `[未支持的 Telegram 消息类型: ${kind}]`;
   }
   return {
     channel: "telegram",
@@ -870,7 +905,7 @@ async function handleTelegramCallback(request, env, ctx) {
   }
   if (!env.DB) return json({ error: "queue not configured" }, 503);
   const raw = await request.text();
-  if (raw.length > 256 * 1024) return json({ error: "body too large" }, 413);
+  if (raw.length > 1024 * 1024) return json({ error: "body too large" }, 413);
   let update;
   try {
     update = JSON.parse(raw || "{}");
@@ -954,7 +989,7 @@ async function insertMessage(env, msg, payload) {
 // signature-checked, sender-allowlisted callback, and the platforms serve
 // media from rotating CDN/OSS hosts that an allowlist keeps missing. Keep
 // only anti-abuse basics: https, no localhost/internal names, no
-// private/reserved IP literals (redirects are rejected below too).
+// private/reserved IP literals (each redirect hop is re-checked too).
 function isBlockedMediaHost(hostname) {
   const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
   if (!host || host === "localhost" || host.endsWith(".localhost") ||
@@ -994,13 +1029,24 @@ async function storeMedia(env, msg) {
     if (!data.downloadUrl) throw new Error("messageFiles/download returned no downloadUrl");
     downloadUrl = data.downloadUrl;
   }
-  const parsed = new URL(downloadUrl);
-  if (parsed.protocol !== "https:" || isBlockedMediaHost(parsed.hostname)) {
-    throw new Error(`media download URL rejected: ${parsed.protocol}//${parsed.hostname}`);
-  }
-  const resp = await fetch(downloadUrl, { redirect: "manual" });
-  if (resp.status >= 300 && resp.status < 400) {
-    throw new Error(`media download redirect HTTP ${resp.status}`);
+  // Follow redirects (CDN/OSS signed URLs commonly 302 to the real
+  // object; rejecting them lost legit media the same way the host
+  // allowlist did), re-validating https + non-private host on every hop
+  // so a redirect cannot bounce the fetch somewhere internal.
+  let resp = null;
+  let currentUrl = downloadUrl;
+  for (let hop = 0; hop <= 5; hop++) {
+    const parsed = new URL(currentUrl);
+    if (parsed.protocol !== "https:" || isBlockedMediaHost(parsed.hostname)) {
+      throw new Error(`media download URL rejected: ${parsed.protocol}//${parsed.hostname}`);
+    }
+    resp = await fetch(currentUrl, { redirect: "manual" });
+    if (resp.status < 300 || resp.status >= 400) break;
+    const location = resp.headers.get("location");
+    if (!location || hop === 5) {
+      throw new Error(`media download redirect HTTP ${resp.status}`);
+    }
+    currentUrl = new URL(location, currentUrl).toString();
   }
   if (!resp.ok) throw new Error(`media download HTTP ${resp.status}`);
   const declared = Number(resp.headers.get("content-length") || 0);
@@ -1142,7 +1188,7 @@ async function handleCallback(request, env, ctx) {
     return new Response("success", { status: 200 });
   }
   if (!env.DB) return json({ error: "queue not configured" }, 503);
-  if (raw.length > 256 * 1024) return json({ error: "body too large" }, 413);
+  if (raw.length > 1024 * 1024) return json({ error: "body too large" }, 413);
   let body;
   try {
     body = JSON.parse(raw || "{}");
@@ -1223,6 +1269,25 @@ async function handleCallback(request, env, ctx) {
     }
   }
   const inserted = await insertMessage(env, msg, payload);
+  // RichText with several attachments: queue attachments 2..N as sibling
+  // rows (one media_ref per row) instead of silently dropping them.
+  // INSERT OR IGNORE on `${id}#n` makes platform retries idempotent.
+  const extraMsgs = [];
+  if (inserted && Array.isArray(msg.download_codes) && msg.download_codes.length > 1) {
+    for (let i = 1; i < msg.download_codes.length; i++) {
+      const extra = {
+        ...msg,
+        id: `${msg.id}#${i + 1}`,
+        text: `[附件 ${i + 1}/${msg.download_codes.length}]`,
+        card_instance_id: null,
+        action: null,
+        download_code: msg.download_codes[i],
+        download_codes: [msg.download_codes[i]],
+        media_ref: null,
+      };
+      if (await insertMessage(env, extra, payload)) extraMsgs.push(extra);
+    }
+  }
   if (inserted && ctx && ctx.waitUntil) {
     // 🤔 ack + media download must not delay the callback response.
     ctx.waitUntil(
@@ -1235,6 +1300,7 @@ async function handleCallback(request, env, ctx) {
             console.error("emotion ack failed:", err.message));
         }
         await storeMediaOrMarkFailed(env, msg);
+        for (const extra of extraMsgs) await storeMediaOrMarkFailed(env, extra);
       })(),
     );
   }

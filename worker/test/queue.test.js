@@ -1205,3 +1205,58 @@ test("retention cleanup deletes only terminal rows past 7 days; in-flight rows a
   assert.deepEqual(body.deleted, { messages: 0, media: 0, media_chunks: 0, cards: 0 });
   assert.equal(body.webhooks_cleared, 0);
 });
+
+test("richText multi-attachment: all queued, redirect followed, unknown type labelled", async () => {
+  // Same-class audit after the media host allowlist removal: richText
+  // used to keep only the first downloadCode, media redirects were
+  // rejected outright, and unknown msgtypes queued as silent blanks.
+  const env = makeEnv();
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("accessToken")) {
+      return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }),
+        { headers: { "Content-Type": "application/json" } });
+    }
+    if (u.includes("messageFiles/download")) {
+      return new Response(JSON.stringify(
+        { downloadUrl: "https://cdn.example.com/redir.jpg" }),
+        { headers: { "Content-Type": "application/json" } });
+    }
+    if (u.includes("redir.jpg")) {
+      return new Response(null, {
+        status: 302, headers: { Location: "https://oss.example.com/real.jpg" },
+      });
+    }
+    if (u.includes("real.jpg")) {
+      return new Response(new Uint8Array([9, 9]),
+        { headers: { "Content-Type": "image/jpeg" } });
+    }
+    return new Response(JSON.stringify({}),
+      { headers: { "Content-Type": "application/json" } });
+  };
+  const headers = await signHeaders(env);
+  const resp = await worker.fetch(new Request("https://x/dingtalk/callback", {
+    method: "POST", headers,
+    body: JSON.stringify({
+      msgId: "rich1", msgtype: "richText",
+      content: { richText: [
+        { text: "看这两张" }, { downloadCode: "c1" }, { downloadCode: "c2" },
+      ] },
+      senderStaffId: "staff-owner", conversationId: "c1", conversationType: "1",
+    }),
+  }), env, ctx);
+  assert.equal((await resp.json()).queued, true);
+  await Promise.all(ctx.pending || []);
+  const main = env.DB.messages.get("rich1");
+  assert.ok(main.text.includes("共2个附件"), main.text);
+  assert.ok(!main.media_ref.startsWith("media_failed:"), main.media_ref);
+  const extra = env.DB.messages.get("rich1#2");
+  assert.ok(extra, "second attachment queued as sibling row");
+  assert.ok(!extra.media_ref.startsWith("media_failed:"), extra.media_ref);
+
+  const unknown = normalizePayload({
+    msgId: "u1", msgtype: "markdown", content: {},
+    senderStaffId: "staff-owner", conversationId: "c1",
+  });
+  assert.ok(unknown.text.includes("未支持的消息类型: markdown"), unknown.text);
+});

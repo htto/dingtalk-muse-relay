@@ -55,6 +55,7 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 FILE_EXTENSIONS = {
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "zip", "rar",
     "txt", "md", "csv", "json", "png", "jpg", "jpeg", "gif",
+    "webp", "bmp", "mp3", "wav", "mp4", "mov",
 }
 
 

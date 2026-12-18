@@ -55,7 +55,9 @@ Worker 用机器人 OpenAPI（或未过期的 sessionWebhook）把回复发回�
    claim 会等媒体下载落定（最多 30 秒）再领取。下载地址是钉钉/Telegram
    接口凭 downloadCode 现场换的、发送者已过 allowlist，所以不对媒体
    域名再加白名单（平台 CDN/OSS 域名会轮换）；只强制 https、拒绝
-   localhost/内网/保留地址和重定向。
+   localhost/内网/保留地址，下载重定向逐跳复检后跟随（最多 5 跳）。
+   富文本里的多个附件会拆成兄弟消息逐个下载，不只取第一个；
+   未支持的消息类型会标注类型入队，不留空白消息。
 5. Muse 侧 hook 发现 pending > 0，唤醒 Muse，用 `queue_poller.py claim`
    领取消息（状态变 `claimed` 并发 `claim_token`；10 分钟未回复自动回队列，
    token 轮换使旧 agent 的迟到回复被拒 409，防重复；长任务用 `extend` 续租）。

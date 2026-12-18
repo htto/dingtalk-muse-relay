@@ -506,3 +506,16 @@ test("telegram webhook-info: auth, strips secret_token", async () => {
   }), env2, ctx);
   assert.equal(resp.status, 503);
 });
+
+test("normalizeTelegramUpdate animation/sticker/location not blank", () => {
+  const base = { chat: { id: 42, type: "private" }, from: { id: 7 } };
+  const anim = normalizeTelegramUpdate({ message: {
+    ...base, message_id: 1, animation: { file_id: "a1" } } });
+  assert.equal(anim.download_code, "a1");
+  const sticker = normalizeTelegramUpdate({ message: {
+    ...base, message_id: 2, sticker: { file_id: "s1" } } });
+  assert.equal(sticker.download_code, "s1");
+  const loc = normalizeTelegramUpdate({ message: {
+    ...base, message_id: 3, location: { latitude: 1, longitude: 2 } } });
+  assert.ok(loc.text.includes("location"), loc.text);
+});
