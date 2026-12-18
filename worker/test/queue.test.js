@@ -42,6 +42,46 @@ class FakeD1 {
           });
           return { meta: { changes: 1 } };
         }
+        // --- retention cleanup (cleanupOldData); specific prefixes first ---
+        if (sql.startsWith("DELETE FROM messages WHERE status IN ('replied','dead')")) {
+          let n = 0;
+          for (const [k, m] of [...db.messages]) {
+            if (["replied", "dead"].includes(m.status) && (m.replied_at || m.created_at) < a[0]) { db.messages.delete(k); n++; }
+          }
+          return { meta: { changes: n } };
+        }
+        if (sql.startsWith("UPDATE messages SET session_webhook=NULL, session_expires_at=NULL WHERE session_webhook IS NOT NULL")) {
+          let n = 0;
+          for (const m of db.messages.values()) {
+            if (m.session_webhook && m.session_expires_at < a[0]) { m.session_webhook = null; m.session_expires_at = null; n++; }
+          }
+          return { meta: { changes: n } };
+        }
+        const inflight = (id) => {
+          const m = db.messages.get(id);
+          return Boolean(m) && ["pending", "claimed", "replying"].includes(m.status);
+        };
+        // Faithful to the SQL: in-flight protection exists only when the
+        // statement carries the NOT EXISTS clause (so dropping it in the
+        // Worker is caught here, like the NULL-guard case).
+        const guardsInFlight = (sql) => sql.includes("NOT EXISTS");
+        if (sql.startsWith("DELETE FROM media WHERE created_at")) {
+          const guard = guardsInFlight(sql);
+          let n = 0;
+          for (const [k, v] of [...db.media]) if (v.created_at < a[0] && !(guard && inflight(k))) { db.media.delete(k); n++; }
+          return { meta: { changes: n } };
+        }
+        if (sql.startsWith("DELETE FROM media_chunks WHERE created_at")) {
+          const guard = guardsInFlight(sql);
+          const before = db.chunks.length;
+          db.chunks = db.chunks.filter((c) => !(c.created_at < a[0] && !(guard && inflight(c.message_id))));
+          return { meta: { changes: before - db.chunks.length } };
+        }
+        if (sql.startsWith("DELETE FROM cards WHERE created_at")) {
+          let n = 0;
+          for (const [k, v] of [...db.cards]) if (v.created_at < a[0]) { db.cards.delete(k); n++; }
+          return { meta: { changes: n } };
+        }
         if (sql.includes("status='dead'") && sql.includes("status='replying'")) {
           let n = 0;
           for (const m of db.messages.values()) {
@@ -1070,4 +1110,55 @@ test("schema mismatch (missing column) is reported with the migrations to run, n
   assert.equal(resp.status, 502);
   assert.match((await resp.json()).detail, /missing "claim_token".*002-attempts-claim-token/);
   assert.equal((await worker.fetch(new Request("https://x/health"), env2, ctx)).status, 200, "health queries do not reference the column");
+});
+
+// --- retention: daily cron / POST /queue/cleanup --------------------------------
+
+test("retention cleanup deletes only terminal rows past 7 days; in-flight rows and their media survive", async () => {
+  const env = makeEnv();
+  const now = Date.now();
+  const old = now - 8 * 86400000;
+  const fresh = now - 6 * 86400000;
+  seedRow(env, { id: "old-replied", status: "replied", replied_at: old, created_at: old });
+  seedRow(env, { id: "old-dead", status: "dead", created_at: old });
+  seedRow(env, { id: "old-pending", status: "pending", created_at: old });            // stuck, must survive
+  seedRow(env, { id: "old-claimed", status: "claimed", claimed_at: old, created_at: old });
+  seedRow(env, { id: "old-replying", status: "replying", claimed_at: old, created_at: old });
+  seedRow(env, { id: "fresh-replied", status: "replied", replied_at: fresh, created_at: old }); // replied recently: keep
+  env.DB.media.set("old-replied", { message_id: "old-replied", created_at: old });
+  env.DB.media.set("old-pending", { message_id: "old-pending", created_at: old });   // protected (in flight)
+  env.DB.media.set("orphan", { message_id: "gone", created_at: old });               // message already deleted
+  env.DB.media.set("fresh", { message_id: "fresh-replied", created_at: fresh });
+  env.DB.chunks.push({ message_id: "old-replied", idx: 0, created_at: old },
+                     { message_id: "old-claimed", idx: 0, created_at: old },
+                     { message_id: "fresh", idx: 0, created_at: fresh });
+  env.DB.cards.set("card-old", { card_instance_id: "card-old", created_at: old });
+  env.DB.cards.set("card-new", { card_instance_id: "card-new", created_at: fresh });
+  seedRow(env, { id: "hook-old", session_webhook: "https://oapi.dingtalk.com/robot/send?access_token=x",
+    session_expires_at: now - 1000, created_at: fresh });
+  seedRow(env, { id: "hook-live", session_webhook: "https://oapi.dingtalk.com/robot/send?access_token=y",
+    session_expires_at: now + 3600_000, created_at: fresh });
+
+  // manual run reports what it removed
+  let resp = await api(env, "/queue/cleanup", {});
+  assert.equal(resp.status, 200);
+  let body = await resp.json();
+  assert.equal(body.retention_days, 7);
+  assert.deepEqual(body.deleted, { messages: 2, media: 2, media_chunks: 1, cards: 1 });
+  assert.equal(body.webhooks_cleared, 1);
+  assert.deepEqual([...env.DB.messages.keys()].sort(),
+    ["fresh-replied", "hook-live", "hook-old", "old-claimed", "old-pending", "old-replying"]);
+  assert.deepEqual([...env.DB.media.keys()].sort(), ["fresh", "old-pending"]);
+  assert.deepEqual(env.DB.chunks.map((c) => c.message_id).sort(), ["fresh", "old-claimed"]);
+  assert.deepEqual([...env.DB.cards.keys()], ["card-new"]);
+  assert.equal(env.DB.messages.get("hook-old").session_webhook, null);
+  assert.ok(env.DB.messages.get("hook-live").session_webhook, "live webhook kept");
+  // the cron handler runs the same job and is idempotent
+  const waits = [];
+  await worker.scheduled({}, env, { waitUntil: (p) => waits.push(p) });
+  await Promise.all(waits);
+  resp = await api(env, "/queue/cleanup", {});
+  body = await resp.json();
+  assert.deepEqual(body.deleted, { messages: 0, media: 0, media_chunks: 0, cards: 0 });
+  assert.equal(body.webhooks_cleared, 0);
 });
