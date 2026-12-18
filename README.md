@@ -151,18 +151,25 @@ routeKey——只设 `callbackType=HTTP` 不带 routeKey，点击不会被投递
 1. `BROKER_TOKEN` 存入 Muse 安全连接器（`custom.dingtalk-broker`），
    不经过聊天；`queue_poller.py` 请求时由连接器注入，token 不出现在
    代码、命令行和日志里。
-2. hook 每 5 秒轮询 Worker `/health` 的 pending 计数，有新消息唤醒 Muse
+2. hook 每 5 秒轮询 Worker `/health`（`pending` + `stale_claimed`：租约过期的 claim 只有再唤醒才能被领回），
+   按 `examples/hook-poll.sh` 做唤醒合并（总量增长才 wake；>0 且 60s 未被领走也 wake），
+   有新消息唤醒 Muse
    用 `queue_poller.py claim` 领取、处理、`reply` 回复。间隔可调：
    5 秒约 1.7 万次请求/天，仍在 Cloudflare 免费额度（10 万次/天）内；
    调到 2 秒约 4.3 万次/天也够，但收益递减。
 3. 看门狗定期查队列健康；额度提醒等主动消息走 `queue_poller.py send`。
-4. 调度模式（2026-12-17 起）：被唤醒的 agent 先整批领取并分诊——简单问题
+4. 调度模式（2026-12-17 起）：被唤醒的 agent 用 `claim --by-conversation` 整批领取最老会话并分诊——
+   10 秒内能答的当场答；否则先 `reply --progress`（ack + 计划 + 预计时长，消息仍是 claimed、🤔 保留、
+   租约续期）；长任务登记到共享状态文件（`examples/task_state.py`，崩溃安全：独立锁文件 + 原子替换 +
+   boot_id/心跳判孤儿 + `--resume-from`）、拆后台
    当场答；长任务登记到共享状态文件（`examples/task_state.py`）、拆后台
-   执行并先回进展，不阻塞后续消息；后到的补充/否决/叫停优先处理，写入
+   执行并自己当 supervisor：每 10–15 秒 `wait` + `task_state.py check`（心跳）+ `queue_poller.py extend`
+   （续 D1 租约），`stop` 就 close、`veto/supplement` 就 steer，不阻塞后续消息；后到的补充/否决/叫停由
+   新唤醒的 agent 查注册表后写成 directive（不自己重做），`orphaned` 的任务从 checkpoint 续或取消，写入
    状态文件，长任务在推送/部署/发送/删除等不可逆步骤前必须复查并服从。
    否决在单个工具调用执行中到达时，该调用结束后、下一步前生效，不是
    瞬间中断；已执行的不可逆步骤如实说明。并发上限 3，回复带上下文引用
-   防乱序答非所问。示例 prompt 见 `examples/agent-prompt.md`。
+   防乱序答非所问。会话上下文靠 `examples/convo_log.py` 的追加式日志接力。示例 prompt 见 `examples/agent-prompt.md`。
 5. 上下文记忆（每批唤醒的是新 agent，靠文件接力，`examples/context_state.py`）：
    - 滚动会话摘要 `conversation-summary.json`：调度员处理前读、处理后更新
      （最近话题、未决问题、指代对象、近 12 轮要点，带锁自动限长），
@@ -175,6 +182,17 @@ routeKey——只设 `callbackType=HTTP` 不带 routeKey，点击不会被投递
      `/reply`/Telegram 不返回 id 时以 pending 键登记、按 action 兜底查
      最近未点卡片。注册表保留 100 张/14 天。
    - 任务上下文包：`task_state.py start --background/--goal/--constraints/
+     --cards`，`check/list` 输出完整上下文，新调度员无需原对话即可接手。`task_state.py` 现为崩溃安全
+     （锁文件与数据文件分开、tmp+fsync+rename、boot_id/心跳判孤儿、`start --resume-from` 断点续做），
+     CLI 与上下文包字段不变。
+6. 资源上限（Free 套餐 10ms CPU/请求）：`reply-file` 由 poller 以原始二进制上传、Worker 手工拼
+   multipart；入站媒体流式写分片（不整块缓冲）；`MEDIA_MAX_BYTES` / `REPLY_FILE_MAX_BYTES` 可调低
+   （默认 20MB）。媒体分片只有总长戳上之后才发放，中途被杀的下载返回 502 而不是半截文件。
+   库结构落后于代码时 Worker 返回 `schema mismatch` 并列出该跑的 migration，不要误判成钉钉故障。
+   poller 的所有错误都是 `{ok:false,http_status,error,hint}`，按 `hint` 办。
+
+测试：`cd worker && npm test`（42 项）；根目录 `python3 -m unittest test_queue_poller test_task_state
+test_convo_log test_hook_poll`（`test_context_state` 需要 Linux 的 fcntl）。
      --cards`，`check/list` 输出完整上下文，新调度员无需原对话即可接手。
 
 ## Telegram 接入（可选，与钉钉共用队列）
@@ -244,17 +262,17 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 | `POST /telegram/callback` | Telegram webhook 入口（secret_token 头校验 + chat_id allowlist） |
 | `POST /telegram/setup` `{"url"?}` | Worker 用自己的 Secret 调 setWebhook（Bearer 鉴权，不回显 token/secret） |
 | `GET /telegram/webhook-info` | getWebhookInfo（Bearer 鉴权） |
-| `GET /health` | `{"ok":true,"version":...,"pending":n,"counts":{...},"stale_claimed":n,"dead":n}`，无鉴权，只报计数 |
+| `GET /health` | `{"ok":true,"version":...,"pending":n,"counts":{...},"stale_claimed":n,"dead":n}`，无鉴权，只报计数；库结构落后于代码时 500 `schema mismatch` 带该跑的 migration |
 | `GET /queue/status` | pending 及各状态计数 |
-| `POST /queue/claim` `{"limit":10}` | 领取 pending，返回 `claim_token`/`attempts`（10 分钟未回复自动回队列并轮换 token） |
+| `POST /queue/claim` `{"limit":10,"by_conversation"?:true}` | 领取 pending，返回 `claim_token`/`attempts`（10 分钟未回复自动回队列并轮换 token）；`by_conversation` 一条 SQL 原子领走最老会话的全部 pending，每行独立 token |
 | `POST /queue/release` / `POST /queue/ack` / `POST /queue/extend` `{"id","claim_token"}` | 放回队列（attempts+1，满 5 死信）/ 标记已处理 / 续租 |
-| `POST /reply` `{"id","text","buttons"?,"claim_token"}` | 按 channel 回复；重复/过期 token 409；长文本分块失败只补发未送达部分 |
-| `POST /reply-file` `{"id","filename","content_base64","claim_token","mark_replied"?}` | 回复文件（≤20MB），默认标记已回复 |
+| `POST /reply` `{"id","text","buttons"?,"claim_token","progress"?}` | 按 channel 回复；重复/过期 token 409；长文本分块失败只补发未送达部分；`progress:true` 发文字但回到 claimed、保留 🤔、续租，最终回复不带它 |
+| `POST /reply-file` | 回复文件（≤`REPLY_FILE_MAX_BYTES`，默认 20MB），默认标记已回复。poller 用二进制形式：`?id=&filename=&claim_token=&mark_replied=0` + 原始字节 body；旧 JSON `{"id","filename","content_base64",...}` 仍可用 |
 | `POST /send` `{"text","buttons"?,"channel"?,"staff_id"?,"conversation_id"?,"chat_id"?}` | 主动私聊/群聊（channel=telegram 发 Telegram） |
-| `GET /media/<message-id>` | 下载入站媒体（超 1.5MB 的只存 downloadCode 标记） |
+| `GET /media/<message-id>` | 下载入站媒体（≤20MB，超 1.5MB 分片存 `media_chunks`，流式落库；下载中途被杀返回 502 `media chunks incomplete`，更大只留 `oversize` 标记） |
 
 `queue_poller.py` 子命令与上表一一对应：
-`status` / `claim` / `reply` / `reply-file` / `release` / `ack` / `extend` / `send` / `media` /
+`status` / `claim [--by-conversation]` / `reply [--progress]` / `reply-file [--then-text]` / `release` / `ack` / `extend` / `send` / `media` /
 `telegram-setup` / `telegram-webhook-info`，
 均需 `--broker-url https://<worker>.workers.dev`。
 
@@ -277,10 +295,11 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 |---|---|
 | 钉钉后台报「消息接收地址校验失败」 | 校验服务器连不上 `*.workers.dev`（及部分免费托管域名）。给 Worker 绑自有域名再填回调地址；地址 GET 应返回 `success`。校验偶尔第一次失败、重试成功，先确认 GET 可达再重试发布 |
 | 发消息没有 🤔 | 回调没到 Worker：查 `/health`、钉钉后台接收模式是否为 HTTP 且已发布新版本、域名证书是否生效 |
-| 有 🤔 但没回复 | 消息已入队，Muse 侧没领取：查 hook 轮询和 `queue_poller.py status` 的 pending；消息不会丢，恢复后自动领取 |
+| 有 🤔 但没回复 | 消息已入队，Muse 侧没领取：查 hook 轮询和 `queue_poller.py status` 的 pending；`stale_claimed>0` 表示领取后 worker 死了，hook 会按 `pending+stale_claimed` 再唤醒，下一次 claim 领回；消息不会丢 |
 | 卡片按钮点了没反应 | 多半是建卡没带 `callbackRouteKey` 或路由未注册（只设 `callbackType=HTTP` 不够）；确认 `CARD_CALLBACK_URL` 已设且与回调地址一致，Worker 日志看注册结果 |
 | 回复 409 | 同一条消息已回复过，防重复机制，属正常 |
-| 媒体取不到 | 超 1.5MB 只存 downloadCode 标记，过期失效；大文件让用户压缩或分开发 |
+| 媒体取不到 | `media_ref` 为 `oversize:*`：超 20MB（或 `MEDIA_MAX_BYTES`）让用户压缩重发；`media_failed:*`：Worker 日志有原因；502 `media chunks incomplete`：下载中途被杀，等 claim 领回后让用户重发 |
+| 每次 claim 都 502 且 detail 带 `no such column/table` | 已有库没跑 `worker/migrations/` 里的 002/003/004 就部署了新代码；按 detail 提示跑对应 migration |
 | 改了配置不生效 | 钉钉应用改配置必须发布新版本；Worker 改变量/Secret 后要重新部署 |
 | Telegram 发消息没反应 | 查三个 TELEGRAM_* Secret 是否齐全、chat_id 是否在 allowlist（Worker 日志有 ignored chat_id 行）、setWebhook 的 secret_token 是否与 Worker Secret 一致；`getWebhookInfo` 看 last_error_message |
 
