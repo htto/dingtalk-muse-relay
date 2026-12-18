@@ -65,7 +65,8 @@ class _StubHandler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n) if n else b""
         _StubHandler.last = {"method": self.command, "path": self.path,
-                             "ctype": self.headers.get("Content-Type", ""), "body": body}
+                             "ctype": self.headers.get("Content-Type", ""), "body": body,
+                             "headers": {k.lower(): v for k, v in self.headers.items()}}
         self.send_response(self.status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(self.body)))
@@ -177,7 +178,8 @@ class BrokerErrorTest(unittest.TestCase):
         self.assertEqual(req["path"].split("?")[0], "/reply-file")
         self.assertEqual(q["id"], ["m1"])
         self.assertEqual(q["filename"], [os.path.basename(path)])
-        self.assertEqual(q["claim_token"], ["tok"])
+        self.assertNotIn("claim_token", q, "the claim token never goes in the URL (access logs)")
+        self.assertEqual(req["headers"].get("x-claim-token"), "tok", "it travels in a header")
         self.assertEqual(q["mark_replied"], ["0"], "--then-text => mark_replied=0")
         self.assertEqual(req["ctype"], "application/octet-stream")
         self.assertEqual(req["body"], payload, "bytes go on the wire verbatim, no base64/JSON")

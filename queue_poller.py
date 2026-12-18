@@ -41,7 +41,8 @@ Worker 4xx/5xx answers are printed as JSON {"ok":false,"http_status":n,
 "error":...,"hint":...} on stdout with exit code 1, so the agent can read the
 reason and decide whether a retry is safe (409 = do not resend). reply-file
 is sent as a raw binary body (no base64/JSON on either side: the Worker's
-Free-plan CPU budget is 10ms per request).
+Free-plan CPU budget is 10ms per request), with the claim token in an
+X-Claim-Token header rather than the URL.
 """
 
 from __future__ import annotations
@@ -111,7 +112,7 @@ def _hint(http_status: int) -> str:
     }.get(http_status, "inspect `error`; do not blindly retry")
 
 
-def _request(url: str, credential: str, payload=None, method: str = "POST"):
+def _request(url: str, credential: str, payload=None, method: str = "POST", headers=None):
     """Build and open the request; turn every failure into BrokerError."""
     host = urllib.parse.urlparse(url).hostname
     # bytes payload => raw upload (reply-file); anything else => JSON body.
@@ -121,6 +122,8 @@ def _request(url: str, credential: str, payload=None, method: str = "POST"):
     request.add_header("Content-Type", "application/octet-stream" if raw else "application/json")
     # Cloudflare rejects the default Python-urllib user agent with 403.
     request.add_header("User-Agent", "dingtalk-relay-queue-poller/1.0")
+    for k, v in (headers or {}).items():
+        request.add_header(k, v)
     add_surrogate_to_request(request, credential, allowed_hosts=[host])
     try:
         return urllib.request.build_opener(NoRedirect()).open(request, timeout=60)
@@ -137,10 +140,12 @@ def _request(url: str, credential: str, payload=None, method: str = "POST"):
         raise BrokerError(0, f"timeout after 60s, result unknown: {exc}") from None
 
 
-def post_raw(url: str, credential: str, body: bytes) -> dict:
+def post_raw(url: str, credential: str, body: bytes, headers: dict | None = None) -> dict:
     """POST a raw binary body to a full URL (reply-file). `call()` takes a path
-    and a JSON payload; passing a full URL to it appends the path argument."""
-    with _request(url, credential, body, "POST") as response:
+    and a JSON payload; passing a full URL to it appends the path argument.
+    Extra headers (e.g. the claim token) never go in the URL, which ends up
+    in access logs."""
+    with _request(url, credential, body, "POST", headers) as response:
         return read_json_response(response)
 
 
@@ -217,7 +222,8 @@ def main() -> int:
     parser.add_argument("--buttons", help="JSON list of {text, action|url}")
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--by-conversation", action="store_true",
-                        help="claim: take the whole oldest conversation instead of N oldest rows")
+                        help="claim: take the whole oldest conversation in one atomic batch "
+                             "(never split by --limit; leftovers reported as `remaining`)")
     parser.add_argument("--progress", action="store_true",
                         help="reply: progress update, not the final answer (message stays claimed)")
     parser.add_argument("--out")
@@ -288,15 +294,15 @@ def dispatch(args) -> dict:
             data = fh.read(20 * 1024 * 1024 + 1)
         if not data or len(data) > 20 * 1024 * 1024:
             raise SystemExit("reply-file: file empty or over 20MB")
-        # Raw body + query params (metadata in the URL, bytes as the body);
-        # the Worker caps it at REPLY_FILE_MAX_BYTES.
+        # Raw body + query params (id/filename/mark_replied in the URL, bytes as
+        # the body); the Worker caps it at REPLY_FILE_MAX_BYTES.
         query = {"id": args.id or "", "filename": os.path.basename(path)}
-        if args.claim_token:
-            query["claim_token"] = args.claim_token
         if args.then_text:
             query["mark_replied"] = "0"
+        # The claim token travels in a header, never in the URL (access logs).
+        headers = {"X-Claim-Token": args.claim_token} if args.claim_token else {}
         url = args.broker_url.rstrip("/") + "/reply-file?" + urllib.parse.urlencode(query)
-        return post_raw(url, args.credential, data)
+        return post_raw(url, args.credential, data, headers)
     if args.command in ("release", "ack", "extend"):
         payload = {"id": args.id}
         if args.claim_token:

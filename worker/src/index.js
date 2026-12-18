@@ -988,27 +988,40 @@ async function storeMedia(env, msg) {
     idx += 1; pieceLen = 0;
   };
   const reader = resp.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      if (multi) await deletePieces();
-      await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
-        .bind(`oversize:${msg.download_code}:${total}`, msg.id).run();
-      return;
-    }
-    let off = 0;
-    while (off < value.length) {
-      const n = Math.min(value.length - off, piece.length - pieceLen);
-      piece.set(value.subarray(off, off + n), pieceLen);
-      pieceLen += n; off += n;
-      if (pieceLen === piece.length) {
-        await flush();
-        piece = new Uint8Array(MEDIA_CHUNK_BYTES);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        if (multi) await deletePieces();
+        await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
+          .bind(`oversize:${msg.download_code}:${total}`, msg.id).run();
+        return;
+      }
+      let off = 0;
+      while (off < value.length) {
+        const n = Math.min(value.length - off, piece.length - pieceLen);
+        piece.set(value.subarray(off, off + n), pieceLen);
+        pieceLen += n; off += n;
+        if (pieceLen === piece.length) {
+          await flush();
+          piece = new Uint8Array(MEDIA_CHUNK_BYTES);
+        }
       }
     }
+    if (declared && total !== declared) {
+      // The server promised more bytes than arrived: a truncated download
+      // must fail (storeMediaOrMarkFailed records it), never be stamped as
+      // complete.
+      throw new Error(`media truncated: declared ${declared}, received ${total}`);
+    }
+  } catch (err) {
+    // No orphan piece rows: anything written so far goes away, then the
+    // failure is recorded by the caller.
+    if (multi) await deletePieces().catch(() => {});
+    throw err;
   }
   if (!multi) {
     await env.DB.prepare(
@@ -1444,7 +1457,7 @@ async function handleReplyFile(env, body) {
   return sendReplyFile(env, row, filename, bytes, markReplied);
 }
 
-// POST /reply-file?id=<msg-id>&filename=<name>[&claim_token=..][&mark_replied=0]
+// POST /reply-file?id=<msg-id>&filename=<name>[&mark_replied=0]  (X-Claim-Token header)
 // with the raw bytes as the body (the poller's form): no base64, no JSON.
 async function handleReplyFileBinary(env, request) {
   const url = new URL(request.url);
@@ -1453,7 +1466,10 @@ async function handleReplyFileBinary(env, request) {
   if (!row) return json({ error: "message not found" }, 404);
   if (row.status === "replied") return json({ error: "already replied" }, 409);
   if (row.status === "dead") return json({ error: "message dead-lettered" }, 409);
-  if (!claimTokenOk(row, { claim_token: q.get("claim_token") })) {
+  // The claim token goes in a header (X-Claim-Token), not the URL: query
+  // strings end up in access logs. The query form is accepted for older pollers.
+  const claimToken = request.headers.get("x-claim-token") || q.get("claim_token");
+  if (!claimTokenOk(row, { claim_token: claimToken })) {
     return json({ error: "stale claim token; message was reclaimed" }, 409);
   }
   const limit = replyFileMaxBytes(env);

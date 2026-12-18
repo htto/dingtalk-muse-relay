@@ -264,10 +264,10 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 | `GET /telegram/webhook-info` | getWebhookInfo（Bearer 鉴权） |
 | `GET /health` | `{"ok":true,"version":...,"pending":n,"counts":{...},"stale_claimed":n,"dead":n}`，无鉴权，只报计数；库结构落后于代码时 500 `schema mismatch` 带该跑的 migration |
 | `GET /queue/status` | pending 及各状态计数 |
-| `POST /queue/claim` `{"limit":10,"by_conversation"?:true}` | 领取 pending，返回 `claim_token`/`attempts`（10 分钟未回复自动回队列并轮换 token）；`by_conversation` 一条 SQL 原子领走最老会话的全部 pending，每行独立 token |
+| `POST /queue/claim` `{"limit":10,"by_conversation"?:true}` | 领取 pending，返回 `claim_token`/`attempts`（10 分钟未回复自动回队列并轮换 token）；`by_conversation` 一条 SQL 原子领走最老会话的**全部** pending（不受 `limit` 拆分，硬上限 50，超出部分在 `remaining` 里报告，同一 agent 立刻再 claim），本批共用一个新的 claim_token |
 | `POST /queue/release` / `POST /queue/ack` / `POST /queue/extend` `{"id","claim_token"}` | 放回队列（attempts+1，满 5 死信）/ 标记已处理 / 续租 |
 | `POST /reply` `{"id","text","buttons"?,"claim_token","progress"?}` | 按 channel 回复；重复/过期 token 409；长文本分块失败只补发未送达部分；`progress:true` 发文字但回到 claimed、保留 🤔、续租，最终回复不带它 |
-| `POST /reply-file` | 回复文件（≤`REPLY_FILE_MAX_BYTES`，默认 20MB），默认标记已回复。poller 用二进制形式：`?id=&filename=&claim_token=&mark_replied=0` + 原始字节 body；旧 JSON `{"id","filename","content_base64",...}` 仍可用 |
+| `POST /reply-file` | 回复文件（≤`REPLY_FILE_MAX_BYTES`，默认 20MB），默认标记已回复。poller 用二进制形式：`?id=&filename=&mark_replied=0` + 原始字节 body，claim token 走 **`X-Claim-Token` 头**（不进 URL/访问日志；query 里的 `claim_token=` 仍兼容旧 poller）；旧 JSON `{"id","filename","content_base64",...}` 仍可用 |
 | `POST /send` `{"text","buttons"?,"channel"?,"staff_id"?,"conversation_id"?,"chat_id"?}` | 主动私聊/群聊（channel=telegram 发 Telegram） |
 | `GET /media/<message-id>` | 下载入站媒体（≤20MB，超 1.5MB 分片存 `media_chunks`，流式落库；下载中途被杀返回 502 `media chunks incomplete`，更大只留 `oversize` 标记） |
 
