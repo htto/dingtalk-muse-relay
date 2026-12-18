@@ -3,6 +3,13 @@ main = "src/index.js"
 compatibility_date = "2026-01-01"
 workers_dev = true
 
+# Daily retention at 03:17 UTC: deletes replied/dead messages, media,
+# media_chunks and cards older than 7 days and clears expired session
+# webhooks (in-flight rows are never touched). Same job can be run by hand
+# with POST /queue/cleanup. Remove this block to keep everything forever.
+[triggers]
+crons = ["17 3 * * *"]
+
 # D1 queue for the webhook path (v2). Create the database, apply
 # schema.sql, then uncomment and fill in database_id:
 #   npx wrangler d1 create dingtalk-relay

@@ -139,6 +139,10 @@ routeKey——只设 `callbackType=HTTP` 不带 routeKey，点击不会被投递
 6. 部署 `worker/src/index.js`，访问 `/health` 应返回含 `version`/`pending`/`counts`/`stale_claimed`/`dead`
    的 JSON（`pending:0`，部署后核对 `version` 确认新版生效）。
    已有库部署新版前先按序跑 `worker/migrations/*.sql`。
+7. 保留清理（Cron Trigger）：`wrangler.toml` 已带 `[triggers] crons = ["17 3 * * *"]`；Dashboard 部署则在
+   Settings → Triggers → Cron Triggers 加同一条。每日 03:17 UTC 删 7 天前的已回复/死信消息、媒体、
+   分片、卡片，清过期 sessionWebhook；pending/claimed/replying 永不删。D1 没有过期机制、Free 套餐
+   总存储 5GB，不清理入站媒体迟早填满。要立刻清或核对效果：`POST /queue/cleanup`（Bearer）。
 
 极简选择卡模板在钉钉卡片搭建平台创建：两个变量 `content`（Markdown 正文）
 和 `btns`（按钮数组的 JSON 字符串，每个按钮含 `text`/`color`/`status`/`event`，
@@ -266,6 +270,7 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 | `GET /queue/status` | pending 及各状态计数 |
 | `POST /queue/claim` `{"limit":10,"by_conversation"?:true}` | 领取 pending，返回 `claim_token`/`attempts`（10 分钟未回复自动回队列并轮换 token）；`by_conversation` 一条 SQL 原子领走最老会话的**全部** pending（不受 `limit` 拆分，硬上限 50，超出部分在 `remaining` 里报告，同一 agent 立刻再 claim），本批共用一个新的 claim_token |
 | `POST /queue/release` / `POST /queue/ack` / `POST /queue/extend` `{"id","claim_token"}` | 放回队列（attempts+1，满 5 死信）/ 标记已处理 / 续租 |
+| `POST /queue/cleanup` | 手动跑一次每日保留清理（同 Cron Trigger 的代码路径），返回各表删除行数；只删 7 天前的已回复/死信消息及其媒体、分片、卡片，并清掉过期的 sessionWebhook；pending/claimed/replying 永不删 |
 | `POST /reply` `{"id","text","buttons"?,"claim_token","progress"?}` | 按 channel 回复；重复/过期 token 409；长文本分块失败只补发未送达部分；`progress:true` 发文字但回到 claimed、保留 🤔、续租，最终回复不带它 |
 | `POST /reply-file` | 回复文件（≤`REPLY_FILE_MAX_BYTES`，默认 20MB），默认标记已回复。poller 用二进制形式：`?id=&filename=&mark_replied=0` + 原始字节 body，claim token 走 **`X-Claim-Token` 头**（不进 URL/访问日志；query 里的 `claim_token=` 仍兼容旧 poller）；旧 JSON `{"id","filename","content_base64",...}` 仍可用 |
 | `POST /send` `{"text","buttons"?,"channel"?,"staff_id"?,"conversation_id"?,"chat_id"?}` | 主动私聊/群聊（channel=telegram 发 Telegram） |
@@ -300,7 +305,7 @@ Worker 接口（除回调和 `/health` 外都需 `Authorization: Bearer <BROKER_
 | 回复 409 | 同一条消息已回复过，防重复机制，属正常 |
 | 媒体取不到 | `media_ref` 为 `oversize:*`：超 20MB（或 `MEDIA_MAX_BYTES`）让用户压缩重发；`media_failed:*`：Worker 日志有原因；502 `media chunks incomplete`：下载中途被杀，等 claim 领回后让用户重发 |
 | 每次 claim 都 502 且 detail 带 `no such column/table` | 已有库没跑 `worker/migrations/` 里的 002/003/004 就部署了新代码；按 detail 提示跑对应 migration |
-| 改了配置不生效 | 钉钉应用改配置必须发布新版本；Worker 改变量/Secret 后要重新部署 |
+| D1 越来越大 / 想立刻清理 | `POST /queue/cleanup`（Bearer）手动跑一次 7 天保留清理，响应里有各表删除行数；Cron Trigger 每天 03:17 UTC 自动跑，Dashboard 部署要手动在 Triggers 里加 || 改了配置不生效 | 钉钉应用改配置必须发布新版本；Worker 改变量/Secret 后要重新部署 |
 | Telegram 发消息没反应 | 查三个 TELEGRAM_* Secret 是否齐全、chat_id 是否在 allowlist（Worker 日志有 ignored chat_id 行）、setWebhook 的 secret_token 是否与 Worker Secret 一致；`getWebhookInfo` 看 last_error_message |
 
 `ALLOWED_STAFF_IDS` 怎么拿：先留空部署，自己给机器人发一条消息，
