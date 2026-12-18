@@ -951,3 +951,32 @@ test("inbound media cap: MEDIA_MAX_BYTES lower than the constant => oversize mar
   assert.equal(env.DB.chunks.length, 0, "pieces written before the cap hit are removed");
   assert.equal(env.DB.media.size, 0);
 });
+
+test("schema mismatch (missing column) is reported with the migrations to run, not as a chat-platform fault", async () => {
+  const env = makeEnv();
+  const real = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    if (/FROM messages|INTO messages/.test(sql)) throw new Error("D1_ERROR: no such table: messages: SQLITE_ERROR");
+    return real(sql);
+  };
+  // /health would otherwise report a quiet all-zero count
+  let resp = await worker.fetch(new Request("https://x/health"), env, ctx);
+  assert.equal(resp.status, 500);
+  let body = await resp.json();
+  assert.equal(body.error, "schema mismatch");
+  assert.match(body.detail, /missing "messages".*migrations\//);
+  resp = await api(env, "/queue/claim", {});
+  assert.equal(resp.status, 502);
+  assert.match((await resp.json()).detail, /migrations\/ .*schema\.sql/);
+  // a column only the queue API references is reported there, by name
+  const env2 = makeEnv();
+  const real2 = env2.DB.prepare.bind(env2.DB);
+  env2.DB.prepare = (sql) => {
+    if (/claim_token/.test(sql)) throw new Error("D1_ERROR: no such column: claim_token: SQLITE_ERROR");
+    return real2(sql);
+  };
+  resp = await api(env2, "/queue/claim", {});
+  assert.equal(resp.status, 502);
+  assert.match((await resp.json()).detail, /missing "claim_token".*002-attempts-claim-token/);
+  assert.equal((await worker.fetch(new Request("https://x/health"), env2, ctx)).status, 200, "health queries do not reference the column");
+});

@@ -90,6 +90,28 @@ const EMOTIONS = {
 let cachedAccessToken = null; // { value, expiresAtMs } per isolate, best effort
 let cardCallbackRegisteredFor = null; // routeKey@url registered this isolate
 
+// A Worker deployed against a D1 table that predates a column it references
+// fails every query with "no such column"; make that actionable (which
+// migrations exist) instead of a bare 500/502 that looks like a chat-platform
+// fault — or, on /health, a quiet all-zero count.
+export function schemaMismatch(err) {
+  const m = /no such (?:column|table): (\w+)/.exec(String((err && err.message) || ""));
+  return m ? `D1 schema is missing "${m[1]}": apply the pending file(s) in worker/migrations/ (002-attempts-claim-token, 003-media-chunks-cards, 004-add-msg-id) before deploying this Worker, or schema.sql for a fresh database` : null;
+}
+
+// D1 hiccups keep /health quiet (null => hook stays quiet); a schema mismatch
+// is persistent and must be visible, not swallowed.
+function dbOrNull(err) {
+  const s = schemaMismatch(err);
+  if (s) throw new Error(s);
+  return null;
+}
+function dbOrEmpty(err) {
+  const s = schemaMismatch(err);
+  if (s) throw new Error(s);
+  return { results: [] };
+}
+
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -1623,16 +1645,22 @@ export default {
       let counts = null;
       let staleClaimed = null;
       if (env.DB) {
-        const { results } = await env.DB.prepare(
-          "SELECT status, COUNT(*) AS n FROM messages GROUP BY status",
-        ).all().catch(() => ({ results: [] }));
-        counts = {};
-        for (const r of results || []) counts[r.status] = r.n;
-        pending = counts.pending || 0;
-        const stale = await env.DB.prepare(
-          "SELECT COUNT(*) AS n FROM messages WHERE status IN ('claimed','replying') AND claimed_at < ?",
-        ).bind(Date.now() - CLAIM_LEASE_MS).first().catch(() => null);
-        staleClaimed = stale ? stale.n : null;
+        try {
+          const { results } = await env.DB.prepare(
+            "SELECT status, COUNT(*) AS n FROM messages GROUP BY status",
+          ).all().catch(dbOrEmpty);
+          counts = {};
+          for (const r of results || []) counts[r.status] = r.n;
+          pending = counts.pending || 0;
+          const stale = await env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM messages WHERE status IN ('claimed','replying') AND claimed_at < ?",
+          ).bind(Date.now() - CLAIM_LEASE_MS).first().catch(dbOrNull);
+          staleClaimed = stale ? stale.n : null;
+        } catch (err) {
+          const s = schemaMismatch(err);
+          if (s) return json({ error: "schema mismatch", detail: s }, 500);
+          console.error("health error:", err.message);
+        }
       }
       return json({
         ok: true,
@@ -1650,7 +1678,7 @@ export default {
         return await handleTelegramCallback(request, env, ctx);
       } catch (err) {
         console.error("telegram callback error:", err.message);
-        return json({ error: "callback failed" }, 500);
+        return json({ error: "callback failed", detail: schemaMismatch(err) || undefined }, 500);
       }
     }
     if (pathname === "/dingtalk/callback" && request.method === "GET") {
@@ -1665,7 +1693,7 @@ export default {
         return await handleCallback(request, env, ctx);
       } catch (err) {
         console.error("callback error:", err.message);
-        return json({ error: "callback failed" }, 500);
+        return json({ error: "callback failed", detail: schemaMismatch(err) || undefined }, 500);
       }
     }
     const queuePaths = [
@@ -1750,7 +1778,7 @@ export default {
         return await handleQueueApi(request, env, ctx, pathname);
       } catch (err) {
         console.error("queue api error:", err.message);
-        return json({ error: "request failed", detail: err.message }, 502);
+        return json({ error: "request failed", detail: schemaMismatch(err) || err.message }, 502);
       }
     }
     return json({ error: "not found" }, 404);
