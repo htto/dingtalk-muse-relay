@@ -74,6 +74,12 @@ const MEDIA_WAIT_MS = 30 * 1000; // claim waits this long for media download
 const WORKER_VERSION = "2026-12-18-claim-null";
 const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
 const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // larger inbound media: oversize marker
+// Both caps can be lowered per plan (env MEDIA_MAX_BYTES / REPLY_FILE_MAX_BYTES),
+// never raised past the hard cap; the Free plan's 10ms CPU budget is the reason.
+function mediaMaxBytes(env) {
+  const n = Number(env.MEDIA_MAX_BYTES);
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), MEDIA_MAX_BYTES) : MEDIA_MAX_BYTES;
+}
 const MEDIA_CHUNK_BYTES = 900_000; // media_chunks rows stay under the D1 cap
 const CARD_TTL_MS = 7 * 24 * 3600 * 1000; // choice-card click validity
 const EMOTIONS = {
@@ -927,55 +933,79 @@ async function storeMedia(env, msg) {
   }
   if (!resp.ok) throw new Error(`media download HTTP ${resp.status}`);
   const declared = Number(resp.headers.get("content-length") || 0);
-  if (declared > MEDIA_MAX_BYTES) {
+  if (declared > mediaMaxBytes(env)) {
     await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
       .bind(`oversize:${msg.download_code}:${declared}`, msg.id).run();
     return;
   }
-  // Stream with a hard cap instead of buffering an unbounded body.
-  const parts = [];
-  let total = 0;
+  const maxBytes = mediaMaxBytes(env);
+  const contentType = resp.headers.get("content-type") || "application/octet-stream";
+  // Stream straight into MEDIA_CHUNK_BYTES pieces instead of buffering the
+  // whole body: no full-size alloc+copy (a 20MB concat is ~16ms of CPU on its
+  // own, over the Workers Free plan's 10ms per-request cap) and the peak
+  // buffer stays at one piece. A file that fits in one piece still lands in
+  // the legacy `media` row; larger ones go to media_chunks as they fill,
+  // with `size` = the declared total when known (0 until the final UPDATE
+  // otherwise), so GET /media/:id's integrity check rejects a download that
+  // was killed mid-way instead of serving a truncated file.
+  let piece = new Uint8Array(MEDIA_CHUNK_BYTES), pieceLen = 0, idx = 0, total = 0;
+  let multi = false;
+  const deletePieces = () => env.DB.prepare("DELETE FROM media_chunks WHERE message_id = ?")
+    .bind(msg.id).run();
+  const flush = async () => {
+    if (!multi) {
+      multi = true;
+      await deletePieces();
+    }
+    const bytes = pieceLen === piece.length ? piece : piece.slice(0, pieceLen);
+    await env.DB.prepare(
+      `INSERT INTO media_chunks
+         (message_id, idx, content_type, size, data, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).bind(msg.id, idx, idx === 0 ? contentType : null, declared, bytes, Date.now()).run();
+    idx += 1; pieceLen = 0;
+  };
   const reader = resp.body.getReader();
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     total += value.length;
-    if (total > MEDIA_MAX_BYTES) {
+    if (total > maxBytes) {
       await reader.cancel().catch(() => {});
+      if (multi) await deletePieces();
       await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
         .bind(`oversize:${msg.download_code}:${total}`, msg.id).run();
       return;
     }
-    parts.push(value);
+    let off = 0;
+    while (off < value.length) {
+      const n = Math.min(value.length - off, piece.length - pieceLen);
+      piece.set(value.subarray(off, off + n), pieceLen);
+      pieceLen += n; off += n;
+      if (pieceLen === piece.length) {
+        await flush();
+        piece = new Uint8Array(MEDIA_CHUNK_BYTES);
+      }
+    }
   }
-  const buf = new Uint8Array(total);
-  let off = 0;
-  for (const part of parts) { buf.set(part, off); off += part.length; }
-  const contentType = resp.headers.get("content-type") || "application/octet-stream";
-  if (buf.length <= MEDIA_INLINE_LIMIT) {
+  if (!multi) {
     await env.DB.prepare(
       "INSERT OR REPLACE INTO media (message_id, content_type, size, data, created_at) VALUES (?, ?, ?, ?, ?)",
-    ).bind(msg.id, contentType, buf.length, buf, Date.now()).run();
-  } else {
-    await env.DB.prepare("DELETE FROM media_chunks WHERE message_id = ?")
-      .bind(msg.id).run();
-    let idx = 0;
-    for (let i = 0; i < buf.length; i += MEDIA_CHUNK_BYTES, idx++) {
-      await env.DB.prepare(
-        `INSERT INTO media_chunks
-           (message_id, idx, content_type, size, data, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      ).bind(msg.id, idx, idx === 0 ? contentType : null, buf.length,
-        buf.slice(i, i + MEDIA_CHUNK_BYTES), Date.now()).run();
-    }
-    // media_ref is only set after every chunk landed; a failure midway
-    // leaves the failure marker instead of a half-readable file.
+    ).bind(msg.id, contentType, pieceLen, piece.slice(0, pieceLen), Date.now()).run();
     await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
-      .bind(`d1chunks:${msg.id}:${buf.length}:${idx}`, msg.id).run();
+      .bind(`d1:${msg.id}`, msg.id).run();
     return;
   }
+  if (pieceLen) await flush();
+  if (total !== declared) {
+    // Total was unknown up front (chunked transfer): stamp it on every row.
+    await env.DB.prepare("UPDATE media_chunks SET size = ? WHERE message_id = ?")
+      .bind(total, msg.id).run();
+  }
+  // media_ref is only set after every chunk landed; a failure midway
+  // leaves the failure marker instead of a half-readable file.
   await env.DB.prepare("UPDATE messages SET media_ref = ? WHERE id = ?")
-    .bind(`d1:${msg.id}`, msg.id).run();
+    .bind(`d1chunks:${msg.id}:${total}:${idx}`, msg.id).run();
 }
 
 // Media download runs in waitUntil after the callback response. A failure
@@ -1689,6 +1719,10 @@ export default {
             return json({ error: "media not found" }, 404);
           }
           const expectedSize = results[0].size;
+          if (!expectedSize) {
+            // Streamed download whose total was never stamped: not finished.
+            return json({ error: "media chunks incomplete" }, 502);
+          }
           const buf = new Uint8Array(expectedSize);
           let offset = 0;
           for (let i = 0; i < results.length; i++) {

@@ -138,6 +138,11 @@ class FakeD1 {
           });
           return { meta: { changes: 1 } };
         }
+        if (sql.startsWith("UPDATE media_chunks SET size")) {
+          // streamed download whose total was unknown up front: stamp every row
+          for (const c of db.chunks) if (c.message_id === a[1]) c.size = a[0];
+          return { meta: { changes: db.chunks.filter((c) => c.message_id === a[1]).length } };
+        }
         if (sql.startsWith("DELETE FROM media_chunks")) {
           db.chunks = db.chunks.filter((c) => c.message_id !== a[0]);
           return { meta: { changes: 1 } };
@@ -883,4 +888,66 @@ test("reply-file cap: REPLY_FILE_MAX_BYTES applies to both forms (413)", async (
     content_base64: Buffer.alloc(1001).toString("base64") });
   assert.equal(resp.status, 413);
   assert.equal(env.DB.messages.get("seed1").status, "claimed", "nothing sent, nothing marked");
+});
+
+test("inbound media streams into pieces; a download killed mid-way is never served truncated", async () => {
+  const env = makeEnv();
+  // 2.5MB delivered in 64KB reads; record how many pieces exist mid-stream.
+  let midStreamPieces = null;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("accessToken")) return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }), { headers: { "Content-Type": "application/json" } });
+    if (u.includes("messageFiles/download")) return new Response(JSON.stringify({ downloadUrl: "https://api.dingtalk.com/media/big.jpg" }), { headers: { "Content-Type": "application/json" } });
+    if (u.includes("/media/big.jpg")) {
+      const size = 2_500_000;
+      let sent = 0;
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (sent >= size) { controller.close(); return; }
+          const n = Math.min(64 * 1024, size - sent);
+          controller.enqueue(new Uint8Array(n));
+          sent += n;
+          if (sent >= 1_000_000 && midStreamPieces === null) midStreamPieces = env.DB.chunks.length;
+        },
+      });
+      return new Response(stream, { headers: { "Content-Type": "image/jpeg" } }); // no content-length
+    }
+    return new Response(JSON.stringify({}), { headers: { "Content-Type": "application/json" } });
+  };
+  const headers = await signHeaders(env);
+  await worker.fetch(new Request("https://x/dingtalk/callback", { method: "POST", headers,
+    body: JSON.stringify({ msgId: "big1", msgtype: "picture", content: { downloadCode: "code1" },
+      senderStaffId: "staff-owner", conversationId: "c1", conversationType: "1" }) }), env, ctx);
+  await Promise.all(ctx.pending || []);
+  const row = env.DB.messages.get("big1");
+  assert.ok(row.media_ref.startsWith("d1chunks:big1:2500000:"), row.media_ref);
+  assert.ok(midStreamPieces >= 1, "pieces are written while the download is still running, not buffered whole");
+  assert.ok(env.DB.chunks.every((c) => c.size === 2_500_000), "total stamped on every row afterwards");
+  let resp = await worker.fetch(new Request("https://x/media/big1", { headers: { Authorization: `Bearer ${env.BROKER_TOKEN}` } }), env, ctx);
+  assert.equal((await resp.arrayBuffer()).byteLength, 2_500_000);
+  // Killed mid-way: some pieces, total never stamped, media_ref still the code.
+  env.DB.chunks.push({ message_id: "half1", idx: 0, content_type: "image/jpeg", size: 0, data: new Uint8Array(900_000), created_at: Date.now() });
+  seedRow(env, { id: "half1", msg_id: "half1", media_ref: "download:code2", created_at: Date.now() - 60_000 });
+  resp = await worker.fetch(new Request("https://x/media/half1", { headers: { Authorization: `Bearer ${env.BROKER_TOKEN}` } }), env, ctx);
+  assert.equal(resp.status, 502, "not a truncated 200");
+  assert.equal((await resp.json()).error, "media chunks incomplete");
+});
+
+test("inbound media cap: MEDIA_MAX_BYTES lower than the constant => oversize marker, nothing stored", async () => {
+  const env = makeEnv({ MEDIA_MAX_BYTES: "1000000" });
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("accessToken")) return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }), { headers: { "Content-Type": "application/json" } });
+    if (u.includes("messageFiles/download")) return new Response(JSON.stringify({ downloadUrl: "https://api.dingtalk.com/media/big.jpg" }), { headers: { "Content-Type": "application/json" } });
+    if (u.includes("/media/big.jpg")) return new Response(new Uint8Array(1_100_000), { headers: { "Content-Type": "image/jpeg" } });
+    return new Response(JSON.stringify({}), { headers: { "Content-Type": "application/json" } });
+  };
+  const headers = await signHeaders(env);
+  await worker.fetch(new Request("https://x/dingtalk/callback", { method: "POST", headers,
+    body: JSON.stringify({ msgId: "big2", msgtype: "picture", content: { downloadCode: "code3" },
+      senderStaffId: "staff-owner", conversationId: "c1", conversationType: "1" }) }), env, ctx);
+  await Promise.all(ctx.pending || []);
+  assert.match(env.DB.messages.get("big2").media_ref, /^oversize:code3:/);
+  assert.equal(env.DB.chunks.length, 0, "pieces written before the cap hit are removed");
+  assert.equal(env.DB.media.size, 0);
 });
