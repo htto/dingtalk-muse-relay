@@ -180,13 +180,21 @@ class FakeD1 {
         }
         const cutoff = this.args.length > 1 ? this.args[0] : 0;
         const limit = this.args.length > 1 ? this.args[1] : (this.args[0] || 10);
+        // Faithful SQL semantics: `NOT (media_ref LIKE ... AND fresh)`
+        // is NULL (row filtered out) when media_ref IS NULL, unless the
+        // query carries an explicit `media_ref IS NULL` guard. Do NOT
+        // coerce null to "" here — that masked the 30s text-delay bug.
+        const nullGuard = sql.includes("media_ref IS NULL");
         return {
           results: [...db.messages.values()]
             .filter((m) => m.status === "pending")
-            .filter((m) => !(
-              (String(m.media_ref || "").startsWith("download:") ||
-               String(m.media_ref || "").startsWith("tgfile:")) &&
-              m.created_at > cutoff))
+            .filter((m) => {
+              if (m.media_ref == null) return nullGuard || m.created_at <= cutoff;
+              return !(
+                (m.media_ref.startsWith("download:") ||
+                 m.media_ref.startsWith("tgfile:")) &&
+                m.created_at > cutoff);
+            })
             .sort((x, y) => x.created_at - y.created_at)
             .slice(0, limit),
         };

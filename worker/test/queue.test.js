@@ -182,13 +182,21 @@ class FakeD1 {
         }
         const cutoff = this.args.length > 1 ? this.args[0] : 0;
         const limit = this.args.length > 1 ? this.args[1] : (this.args[0] || 10);
+        // Faithful SQL semantics: `NOT (media_ref LIKE ... AND fresh)`
+        // is NULL (row filtered out) when media_ref IS NULL, unless the
+        // query carries an explicit `media_ref IS NULL` guard. Do NOT
+        // coerce null to "" here — that masked the 30s text-delay bug.
+        const nullGuard = sql.includes("media_ref IS NULL");
         return {
           results: [...db.messages.values()]
             .filter((m) => m.status === "pending")
-            .filter((m) => !(
-              (String(m.media_ref || "").startsWith("download:") ||
-               String(m.media_ref || "").startsWith("tgfile:")) &&
-              m.created_at > cutoff))
+            .filter((m) => {
+              if (m.media_ref == null) return nullGuard || m.created_at <= cutoff;
+              return !(
+                (m.media_ref.startsWith("download:") ||
+                 m.media_ref.startsWith("tgfile:")) &&
+                m.created_at > cutoff);
+            })
             .sort((x, y) => x.created_at - y.created_at)
             .slice(0, limit),
         };
@@ -572,6 +580,16 @@ test("reply-file marks replied; mark_replied=false leaves claimed", async () => 
   assert.equal(resp.status, 409);
 });
 
+test("claim returns fresh NULL media_ref text immediately (no 30s wait)", async () => {
+  const env = makeEnv();
+  // Plain text / card clicks have media_ref NULL and created_at = now.
+  // Regression: SQL three-valued logic held these for MEDIA_WAIT_MS.
+  seedRow(env, { type: "text", media_ref: null });
+  const body = await (await api(env, "/queue/claim", {})).json();
+  assert.equal(body.messages.length, 1);
+  assert.equal(body.messages[0].media_ref, null);
+});
+
 test("claim waits for in-flight media, then claims with marker", async () => {
   const env = makeEnv();
   seedRow(env, { type: "picture", media_ref: "download:code1" });
@@ -645,15 +663,18 @@ test("sendText chunk failure falls back with remainder only", async () => {
   assert.deepEqual(openApiTexts, ["b".repeat(1800), "c".repeat(400)]);
 });
 
-test("choiceCardData crowds: options listed in body, numbered buttons", () => {
+test("choiceCardData: buttons always show full text, never bare numbers", () => {
   const data = choiceCardData("选一个方案", [
     { text: "把 CI 加到 PR 分支试跑并迭代到跑通", action: "ci" },
     { text: "先不用 CI 照修正版手动跑测试", action: "manual" },
     { text: "两个都不要先放着以后再说", action: "later" },
   ]);
-  assert.ok(data.content.includes("1. 把 CI 加到 PR 分支试跑并迭代到跑通"));
   const btns = JSON.parse(data.btns);
-  assert.deepEqual(btns.map((b) => b.text), ["1", "2", "3"]);
+  assert.deepEqual(btns.map((b) => b.text), [
+    "把 CI 加到 PR 分支试跑并迭代到跑通",
+    "先不用 CI 照修正版手动跑测试",
+    "两个都不要先放着以后再说",
+  ]);
   assert.equal(btns[0].event.params.params.action, "ci");
   // Short confirm/cancel stays as-is.
   const short = choiceCardData("确认吗", [

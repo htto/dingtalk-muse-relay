@@ -70,7 +70,7 @@ const SESSION_WEBHOOK_HOSTS = new Set([
 const CLAIM_LEASE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5; // releases + expired claims before dead-letter
 const MEDIA_WAIT_MS = 30 * 1000; // claim waits this long for media download
-const WORKER_VERSION = "2026-12-18-card-id";
+const WORKER_VERSION = "2026-12-18-claim-null";
 const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
 const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // larger inbound media: oversize marker
 const MEDIA_CHUNK_BYTES = 900_000; // media_chunks rows stay under the D1 cap
@@ -329,23 +329,13 @@ export function choiceButton(btn) {
 
 export function choiceCardData(text, buttons = null) {
   const list = (buttons || []).slice(0, 6);
-  // The DingTalk card template is a fixed ~362px wide with buttons in one
-  // horizontal row, so many/long labels truncate. When labels would not
-  // fit, list the full options in the body and shorten buttons to numbers
-  // (the click action is unchanged).
-  const totalChars = list.reduce(
-    (n, b) => n + String(b.text || b.action || "").length, 0);
-  const crowded = list.length > 2 || totalChars > 16;
-  let content = String(text || "");
-  let btns;
-  if (crowded && list.length) {
-    const lines = list.map(
-      (b, i) => `${i + 1}. ${String(b.text || b.action || "")}`);
-    content = content + "\n\n" + lines.join("\n");
-    btns = list.map((b, i) => choiceButton({ ...b, text: String(i + 1) }));
-  } else {
-    btns = list.map(choiceButton);
-  }
+  // Buttons always show their full option text (owner preference,
+  // 2026-12-18): never shorten crowded/long labels to bare numbers like
+  // "1"/"2" that force reading a numbered list in the body to decode.
+  // Keep labels short at the call site; the ~362px template may still
+  // truncate very long ones visually, but the text stays on the button.
+  const content = String(text || "");
+  const btns = list.map(choiceButton);
   return { content, btns: JSON.stringify(btns) };
 }
 
@@ -1185,10 +1175,15 @@ async function handleClaim(env, body) {
   // Wait briefly for in-flight media downloads so the agent does not
   // claim a picture whose blob is not stored yet; after MEDIA_WAIT_MS
   // claim anyway (media_ref then shows download:/media_failed: state).
+  // media_ref IS NULL (plain text / card clicks) must pass immediately:
+  // without the explicit IS NULL guard, SQL three-valued logic makes
+  // NOT (NULL LIKE ... AND ...) evaluate to NULL, silently holding every
+  // text message for the full MEDIA_WAIT_MS.
   const { results } = await env.DB.prepare(
     `SELECT * FROM messages WHERE status='pending'
-       AND NOT ((media_ref LIKE 'download:%' OR media_ref LIKE 'tgfile:%')
-                AND created_at > ?)
+       AND (media_ref IS NULL
+            OR NOT ((media_ref LIKE 'download:%' OR media_ref LIKE 'tgfile:%')
+                    AND created_at > ?))
      ORDER BY created_at ASC LIMIT ?`,
   ).bind(now - MEDIA_WAIT_MS, limit).all();
   const claimed = [];
