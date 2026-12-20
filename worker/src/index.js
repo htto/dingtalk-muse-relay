@@ -71,7 +71,7 @@ const CLAIM_LEASE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5; // releases + expired claims before dead-letter
 const BY_CONVERSATION_MAX = 50; // claim {by_conversation}: whole thread, capped here, never split
 const MEDIA_WAIT_MS = 30 * 1000; // claim waits this long for media download
-const WORKER_VERSION = "2026-12-18-similar-audit";
+const WORKER_VERSION = "2026-12-20-media-http-upgrade";
 const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
 const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // larger inbound media: oversize marker
 // Both caps can be lowered per plan (env MEDIA_MAX_BYTES / REPLY_FILE_MAX_BYTES),
@@ -988,8 +988,11 @@ async function insertMessage(env, msg, payload) {
 // Telegram's own API from a downloadCode that only arrived via the
 // signature-checked, sender-allowlisted callback, and the platforms serve
 // media from rotating CDN/OSS hosts that an allowlist keeps missing. Keep
-// only anti-abuse basics: https, no localhost/internal names, no
-// private/reserved IP literals (each redirect hop is re-checked too).
+// only anti-abuse basics: https (a plain-http URL minted by the
+// platform API — DingTalk richText images come back as
+// http://wukong-file-… — is upgraded to https instead of rejected),
+// no localhost/internal names, no private/reserved IP literals (each
+// redirect hop is re-checked and upgraded the same way).
 function isBlockedMediaHost(hostname) {
   const host = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
   if (!host || host === "localhost" || host.endsWith(".localhost") ||
@@ -1032,11 +1035,19 @@ async function storeMedia(env, msg) {
   // Follow redirects (CDN/OSS signed URLs commonly 302 to the real
   // object; rejecting them lost legit media the same way the host
   // allowlist did), re-validating https + non-private host on every hop
-  // so a redirect cannot bounce the fetch somewhere internal.
+  // so a redirect cannot bounce the fetch somewhere internal. A plain
+  // http hop is upgraded to https rather than rejected: the URL was
+  // minted by the platform API for an allowlisted sender, and DingTalk
+  // hands richText images back as http://wukong-file-… URLs that serve
+  // fine over https — rejecting them lost every richText screenshot.
   let resp = null;
   let currentUrl = downloadUrl;
   for (let hop = 0; hop <= 5; hop++) {
     const parsed = new URL(currentUrl);
+    if (parsed.protocol === "http:") {
+      parsed.protocol = "https:";
+      currentUrl = parsed.toString();
+    }
     if (parsed.protocol !== "https:" || isBlockedMediaHost(parsed.hostname)) {
       throw new Error(`media download URL rejected: ${parsed.protocol}//${parsed.hostname}`);
     }

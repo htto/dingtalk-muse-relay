@@ -54,8 +54,10 @@ Worker 用机器人 OpenAPI（或未过期的 sessionWebhook）把回复发回�
    超 20MB 只留 oversize 标记。下载失败在 `media_ref` 留 `media_failed:` 标记，
    claim 会等媒体下载落定（最多 30 秒）再领取。下载地址是钉钉/Telegram
    接口凭 downloadCode 现场换的、发送者已过 allowlist，所以不对媒体
-   域名再加白名单（平台 CDN/OSS 域名会轮换）；只强制 https、拒绝
-   localhost/内网/保留地址，下载重定向逐跳复检后跟随（最多 5 跳）。
+   域名再加白名单（平台 CDN/OSS 域名会轮换）；只强制 https（钉钉富文本
+   图片返回的是 http://wukong-file-… 地址，自动升级 https 再下载，不
+   直接拒绝）、拒绝 localhost/内网/保留地址，下载重定向逐跳复检并同样
+   升级 http 后跟随（最多 5 跳）。
    富文本里的多个附件会拆成兄弟消息逐个下载，不只取第一个；
    未支持的消息类型会标注类型入队，不留空白消息。
 5. Muse 侧 hook 发现 pending > 0，唤醒 Muse，用 `queue_poller.py claim`

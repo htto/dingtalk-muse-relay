@@ -766,18 +766,22 @@ test("choiceCardData: buttons always show full text, never bare numbers", () => 
   assert.deepEqual(JSON.parse(short.btns).map((b) => b.text), ["确认", "取消"]);
 });
 
-test("media: no host allowlist, but private hosts rejected", async () => {
+test("media: no host allowlist, http upgraded, private hosts rejected", async () => {
   // downloadUrl comes from DingTalk's API for an allowlisted sender; its
-  // OSS/CDN host must not need allowlisting. Private/reserved hosts and
-  // non-https still fail closed.
+  // OSS/CDN host must not need allowlisting. DingTalk returns richText
+  // images as plain http://wukong-file-… URLs: upgrade to https instead
+  // of rejecting. Private/reserved hosts still fail closed, http or not.
   for (const [id, downloadUrl, ok] of [
     ["oss1", "https://wukong-file-im.example-oss.aliyuncs.com/pic.jpg", true],
     ["priv1", "https://192.168.1.1/pic.jpg", false],
-    ["plain1", "http://cdn.example.com/pic.jpg", false],
+    ["plain1", "http://wukong-file-im.example-oss.aliyuncs.com/pic.jpg", true],
+    ["privhttp1", "http://192.168.1.1/pic.jpg", false],
   ]) {
     const env = makeEnv();
+    const fetched = [];
     globalThis.fetch = async (url) => {
       const u = String(url);
+      if (u.includes("pic.jpg")) fetched.push(u);
       if (u.includes("accessToken")) {
         return new Response(JSON.stringify({ accessToken: "at-1", expireIn: 7200 }),
           { headers: { "Content-Type": "application/json" } });
@@ -804,8 +808,11 @@ test("media: no host allowlist, but private hosts rejected", async () => {
     assert.equal((await resp.json()).queued, true);
     await Promise.all(ctx.pending || []);
     const ref = env.DB.messages.get(id).media_ref;
-    if (ok) assert.ok(!ref.startsWith("media_failed:"), ref);
-    else assert.ok(ref.startsWith("media_failed:"), ref);
+    if (ok) {
+      assert.ok(!ref.startsWith("media_failed:"), ref);
+      // The actual fetch must go over https even when DingTalk minted http.
+      assert.ok(fetched.length > 0 && fetched.every((u) => u.startsWith("https://")), fetched);
+    } else assert.ok(ref.startsWith("media_failed:"), ref);
   }
 });
 
