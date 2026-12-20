@@ -766,6 +766,21 @@ test("choiceCardData: buttons always show full text, never bare numbers", () => 
   assert.deepEqual(JSON.parse(short.btns).map((b) => b.text), ["确认", "取消"]);
 });
 
+test("choiceCardData: single newlines become Markdown paragraph breaks", () => {
+  // Template content is Markdown: a lone "\n" renders as a space, so
+  // option lines ran together until each line got a blank line after it.
+  const data = choiceCardData(
+    "部署完选一个：\n• 已部署，帮我验证\n• 晚点再部署", []);
+  assert.equal(data.content,
+    "部署完选一个：\n\n• 已部署，帮我验证\n\n• 晚点再部署");
+  // Existing blank lines collapse to one; code fences/tables stay tight.
+  assert.equal(choiceCardData("a\n\n\nb", []).content, "a\n\nb");
+  assert.equal(choiceCardData("前\n```\nx\n\ny\n```\n后", []).content,
+    "前\n\n```\nx\n\ny\n```\n\n后");
+  assert.equal(choiceCardData("|a|\n|-|\n|1|\n尾", []).content,
+    "|a|\n|-|\n|1|\n\n尾");
+});
+
 test("media: no host allowlist, http upgraded, private hosts rejected", async () => {
   // downloadUrl comes from DingTalk's API for an allowlisted sender; its
   // OSS/CDN host must not need allowlisting. DingTalk returns richText

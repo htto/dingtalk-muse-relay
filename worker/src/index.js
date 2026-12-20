@@ -71,7 +71,7 @@ const CLAIM_LEASE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5; // releases + expired claims before dead-letter
 const BY_CONVERSATION_MAX = 50; // claim {by_conversation}: whole thread, capped here, never split
 const MEDIA_WAIT_MS = 30 * 1000; // claim waits this long for media download
-const WORKER_VERSION = "2026-12-20-media-http-upgrade";
+const WORKER_VERSION = "2026-12-20-card-line-breaks";
 const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
 const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // larger inbound media: oversize marker
 // Both caps can be lowered per plan (env MEDIA_MAX_BYTES / REPLY_FILE_MAX_BYTES),
@@ -387,6 +387,35 @@ export function choiceButton(btn) {
   return { text, color, status: "normal", event };
 }
 
+// The template's `content` variable is a Markdown component: a single
+// "\n" is a soft break and renders as a space, so option lines written
+// one per line collapsed into one run-on paragraph (owner, 2026-12-20).
+// Promote each line to its own paragraph (blank line between) so every
+// written line actually breaks. Fenced code blocks and Markdown table
+// rows keep their single newlines, which those constructs require.
+export function cardMarkdown(text) {
+  const lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let inFence = false;
+  for (const raw of lines) {
+    const line = raw.replace(/[ \t]+$/, "");
+    const isFence = /^\s*```/.test(line);
+    if (!inFence && !isFence && line.trim() === "") continue; // re-added below
+    const prev = out[out.length - 1];
+    if (prev !== undefined && prev !== "") {
+      // Inside a fence (incl. its closing line) and between table rows,
+      // single newlines are load-bearing; everywhere else add a blank.
+      const keepTight = inFence ||
+        (prev.trimStart().startsWith("|") && line.trimStart().startsWith("|"));
+      out.push(keepTight ? line : "", ...(keepTight ? [] : [line]));
+    } else {
+      out.push(line);
+    }
+    if (isFence) inFence = !inFence;
+  }
+  return out.join("\n");
+}
+
 export function choiceCardData(text, buttons = null) {
   const list = (buttons || []).slice(0, 6);
   // Buttons always show their full option text (owner preference,
@@ -394,7 +423,7 @@ export function choiceCardData(text, buttons = null) {
   // "1"/"2" that force reading a numbered list in the body to decode.
   // Keep labels short at the call site; the ~362px template may still
   // truncate very long ones visually, but the text stays on the button.
-  const content = String(text || "");
+  const content = cardMarkdown(text);
   const btns = list.map(choiceButton);
   return { content, btns: JSON.stringify(btns) };
 }

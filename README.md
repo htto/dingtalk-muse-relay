@@ -156,6 +156,9 @@ routeKey——只设 `callbackType=HTTP` 不带 routeKey，点击不会被投递
 回调按钮的 event 为 `sendCardRequest` 并在 params 里带 `action`），
 发布后把模板 ID 填进 `CHOICE_CARD_TEMPLATE_ID`。代码里的默认模板 ID 属于
 原作者组织，在你自己的组织里可能用不了，建议换成自己的。
+注意 `content` 是 Markdown：单个 `\n` 只渲染成空格，选项会挤成一行；
+Worker 发送前会自动把每行提升为独立段落（行间加空行，代码块/表格除外），
+调用方按一行一条正常写即可。
 
 ### 3. Muse 侧
 

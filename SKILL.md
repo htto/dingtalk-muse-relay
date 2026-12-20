@@ -99,6 +99,8 @@ description: 把钉钉机器人消息转发给一个 AI agent（Muse 或其它 a
 1. 钉钉卡片搭建平台新建模板：变量 `content`（Markdown 正文）、
    `btns`（按钮数组 JSON 字符串，回调按钮 event=`sendCardRequest`，
    params 带 `action`）。不要标题、不要 👍👎 页脚。
+   `content` 是 Markdown，单个 `\n` 渲染成空格；Worker 已自动把每行
+   提升为独立段落（行间加空行），正文一行一条写即可，选项逐行显示。
 2. 发布模板，模板 ID 填入 `CHOICE_CARD_TEMPLATE_ID`，重新部署。
    模板不能跨组织复用，必须在自己组织建。
 3. 按钮回调靠 Worker 自动注册 `callbackRouteKey`（默认 `muse-choice-card`）
