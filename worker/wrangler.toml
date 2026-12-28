@@ -7,8 +7,11 @@ workers_dev = true
 # media_chunks and cards older than 7 days and clears expired session
 # webhooks (in-flight rows are never touched). Same job can be run by hand
 # with POST /queue/cleanup. Remove this block to keep everything forever.
+# The */5 cron is the backlog watchdog (only active when the plain var
+# BACKLOG_ALERT_MINUTES is set, e.g. "5"; see README). It never runs the
+# retention cleanup. Remove it (and the var) to disable the watchdog.
 [triggers]
-crons = ["17 3 * * *"]
+crons = ["17 3 * * *", "*/5 * * * *"]
 
 # D1 queue for the webhook path (v2). Create the database, apply
 # schema.sql, then uncomment and fill in database_id:
@@ -30,6 +33,10 @@ crons = ["17 3 * * *"]
 # request) keep both at 5MB:
 # MEDIA_MAX_BYTES = "5242880"
 # REPLY_FILE_MAX_BYTES = "5242880"
+# Backlog watchdog (plain var, not a Secret): alert in DingTalk when the
+# oldest unclaimed message has waited this many minutes; re-alerts at
+# most every BACKLOG_ALERT_REPEAT_MINUTES (default 30). Unset/0 = off.
+# BACKLOG_ALERT_MINUTES = "5"
 
 # Secrets are NOT stored here. Set them with:
 #   npx wrangler secret put DINGTALK_CLIENT_ID

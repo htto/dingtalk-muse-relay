@@ -71,7 +71,7 @@ const CLAIM_LEASE_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5; // releases + expired claims before dead-letter
 const BY_CONVERSATION_MAX = 50; // claim {by_conversation}: whole thread, capped here, never split
 const MEDIA_WAIT_MS = 30 * 1000; // claim waits this long for media download
-const WORKER_VERSION = "2026-12-20-card-line-breaks";
+const WORKER_VERSION = "2026-12-28-markdown-watchdog";
 const MEDIA_INLINE_LIMIT = 1_500_000; // D1 row cap is 2MB; stay below it
 const MEDIA_MAX_BYTES = 20 * 1024 * 1024; // larger inbound media: oversize marker
 // Both caps can be lowered per plan (env MEDIA_MAX_BYTES / REPLY_FILE_MAX_BYTES),
@@ -141,6 +141,58 @@ export async function cleanupOldData(env, nowMs = Date.now()) {
     "UPDATE messages SET session_webhook=NULL, session_expires_at=NULL WHERE session_webhook IS NOT NULL AND session_expires_at < ?",
     nowMs);
   return { ok: true, retention_days: RETENTION_MS / 86400000, deleted, webhooks_cleared };
+}
+
+// Backlog watchdog (opt-in): the Worker cannot wake Muse, but it can tell
+// the user in DingTalk that messages are sitting unclaimed, which is the
+// one signal available while the Muse side is offline. Enable by setting
+// BACKLOG_ALERT_MINUTES (e.g. "5") and adding a "*/5 * * * *" Cron
+// Trigger; unset/0 keeps it fully off. No state table: an alert fires
+// only while the oldest unhandled message's age is inside a window
+// [threshold + k*repeat, threshold + k*repeat + interval) for k = 0,1,2,...
+// (repeat = BACKLOG_ALERT_REPEAT_MINUTES, default 30), so a 5-minute cron
+// alerts once when the backlog first crosses the threshold and then at
+// most once per repeat period while it persists. If one cron run is
+// missed, the next repeat window still alerts instead of staying silent
+// for the whole episode. A claimed row counts from when
+// its 10-minute lease expires (when it becomes reclaimable), not from
+// claim time, so normal long tasks never trigger this.
+export async function checkBacklogWatchdog(env, nowMs = Date.now(), sendFn = null) {
+  const thresholdMin = Number(env.BACKLOG_ALERT_MINUTES);
+  if (!env.DB || !Number.isFinite(thresholdMin) || thresholdMin <= 0) {
+    return { ok: true, skipped: "watchdog not configured" };
+  }
+  const intervalMin = Number(env.BACKLOG_ALERT_INTERVAL_MINUTES) > 0
+    ? Number(env.BACKLOG_ALERT_INTERVAL_MINUTES) : 5;
+  const leaseMs = 10 * 60 * 1000;
+  const row = await env.DB.prepare(
+    `SELECT COUNT(*) AS n, MIN(since_ms) AS oldest_ms FROM (
+       SELECT CASE WHEN status = 'pending' THEN created_at
+                   ELSE claimed_at + ? END AS since_ms
+       FROM messages
+       WHERE status = 'pending'
+          OR (status IN ('claimed', 'replying')
+              AND claimed_at IS NOT NULL AND claimed_at < ?)
+     )`,
+  ).bind(leaseMs, nowMs - leaseMs).first();
+  const n = (row && row.n) || 0;
+  if (!n || !row.oldest_ms) return { ok: true, backlog: 0, alerted: false };
+  const ageMin = (nowMs - row.oldest_ms) / 60000;
+  const repeatMin = Number(env.BACKLOG_ALERT_REPEAT_MINUTES) > intervalMin
+    ? Number(env.BACKLOG_ALERT_REPEAT_MINUTES) : 30;
+  const inWindow = ageMin >= thresholdMin &&
+    ((ageMin - thresholdMin) % repeatMin) < intervalMin;
+  if (!inWindow) {
+    return { ok: true, backlog: n, age_minutes: Math.floor(ageMin), alerted: false };
+  }
+  const staffId = [...allowedStaffIds(env)][0];
+  if (!staffId) return { ok: true, backlog: n, alerted: false, skipped: "no allowed staff id" };
+  const text =
+    `⚠️ 老大，钉钉队列积压提醒：有 ${n} 条消息已等待约 ${Math.floor(ageMin)} 分钟未被领取，` +
+    `Muse 可能下线或轮询中断。消息在队列里不会丢，恢复后会补处理；` +
+    `这条由 Worker 看门狗发出，不代表 Muse 已收到。`;
+  await (sendFn || sendText)(env, { sender_staff_id: staffId }, text);
+  return { ok: true, backlog: n, age_minutes: Math.floor(ageMin), alerted: true };
 }
 
 function json(body, status = 200) {
@@ -306,7 +358,13 @@ async function sendOpenApiMessage(env, row, msgKey, msgParam) {
   );
 }
 
-async function sendText(env, row, text) {
+function markdownTitle(text) {
+  const first = String(text || "").split("\n").map((l) => l.replace(/^#+\s*/, "").replace(/[*_`>]/g, "").trim()).find(Boolean) || "Muse";
+  return first.slice(0, 60);
+}
+
+async function sendText(env, row, text, format = "text") {
+  const markdown = format === "markdown";
   // Prefer the session webhook while it is still valid (no extra
   // permission needed); fall back to the robot OpenAPI.
   const webhook = row.session_webhook || "";
@@ -321,7 +379,9 @@ async function sendText(env, row, text) {
         let sent = 0;
         try {
         for (const chunk of parts) {
-          const payload = { msgtype: "text", text: { content: chunk } };
+          const payload = markdown
+            ? { msgtype: "markdown", markdown: { title: markdownTitle(chunk), text: chunk } }
+            : { msgtype: "text", text: { content: chunk } };
           if (String(row.conversation_type) === "2" && row.sender_staff_id) {
             payload.at = { atUserIds: [row.sender_staff_id] };
           }
@@ -340,11 +400,13 @@ async function sendText(env, row, text) {
           // the webhook already delivered would duplicate them.
           console.error("session webhook failed, OpenAPI fallback for remainder:", err.message);
           for (const chunk of parts.slice(sent)) {
-            const msgParam = { content: chunk };
-            if (String(row.conversation_type) === "2" && row.sender_staff_id) {
+            const msgParam = markdown
+              ? { title: markdownTitle(chunk), text: chunk }
+              : { content: chunk };
+            if (!markdown && String(row.conversation_type) === "2" && row.sender_staff_id) {
               msgParam.atUserIds = [row.sender_staff_id];
             }
-            await sendOpenApiMessage(env, row, "sampleText", msgParam);
+            await sendOpenApiMessage(env, row, markdown ? "sampleMarkdown" : "sampleText", msgParam);
           }
           return "openapi";
         }
@@ -354,11 +416,13 @@ async function sendText(env, row, text) {
     }
   }
   for (const chunk of chunks(text)) {
-    const msgParam = { content: chunk };
-    if (String(row.conversation_type) === "2" && row.sender_staff_id) {
+    const msgParam = markdown
+      ? { title: markdownTitle(chunk), text: chunk }
+      : { content: chunk };
+    if (!markdown && String(row.conversation_type) === "2" && row.sender_staff_id) {
       msgParam.atUserIds = [row.sender_staff_id];
     }
-    await sendOpenApiMessage(env, row, "sampleText", msgParam);
+    await sendOpenApiMessage(env, row, markdown ? "sampleMarkdown" : "sampleText", msgParam);
   }
   return "openapi";
 }
@@ -1539,7 +1603,7 @@ async function handleReply(env, body, ctx) {
       await updateChoiceCard(env, row.card_instance_id, text, null);
       channel = "choice_card";
     } else {
-      channel = await sendText(env, row, text);
+      channel = await sendText(env, row, text, body.format === "markdown" ? "markdown" : "text");
     }
   } catch (err) {
     await env.DB.prepare(
@@ -1723,7 +1787,7 @@ async function handleSend(env, body) {
       const cardId = await createChoiceCard(env, row, text, buttons);
       return json({ ok: true, channel: "choice_card", card_instance_id: cardId });
     }
-    const channel = await sendText(env, row, text);
+    const channel = await sendText(env, row, text, body.format === "markdown" ? "markdown" : "text");
     return json({ ok: true, channel });
   } catch (err) {
     return json({ error: "send failed", detail: err.message }, 502);
@@ -1958,7 +2022,13 @@ export default {
     }
     return json({ error: "not found" }, 404);
   },
-  async scheduled(_event, env, ctx) {
-    ctx.waitUntil(cleanupOldData(env));
+  async scheduled(event, env, ctx) {
+    // The frequent watchdog cron must not run retention cleanup every
+    // few minutes; the daily cron (and any unknown trigger) runs both.
+    if (event && event.cron === "*/5 * * * *") {
+      ctx.waitUntil(checkBacklogWatchdog(env));
+    } else {
+      ctx.waitUntil(Promise.all([cleanupOldData(env), checkBacklogWatchdog(env)]));
+    }
   },
 };

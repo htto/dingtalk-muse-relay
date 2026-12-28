@@ -150,6 +150,13 @@ routeKey——只设 `callbackType=HTTP` 不带 routeKey，点击不会被投递
    Settings → Triggers → Cron Triggers 加同一条。每日 03:17 UTC 删 7 天前的已回复/死信消息、媒体、
    分片、卡片，清过期 sessionWebhook；pending/claimed/replying 永不删。D1 没有过期机制、Free 套餐
    总存储 5GB，不清理入站媒体迟早填满。要立刻清或核对效果：`POST /queue/cleanup`（Bearer）。
+8. 队列积压看门狗（可选，默认关）：普通变量 `BACKLOG_ALERT_MINUTES=5`（不是 Secret）+ Cron Trigger
+   `*/5 * * * *`（与每日清理那条并存，不要删）。最老一条未领取消息等满 5 分钟时，Worker 直接在钉钉
+   私聊提醒（几条、等了约几分钟、消息不会丢）；之后每 30 分钟至多再提醒一次
+   （`BACKLOG_ALERT_REPEAT_MINUTES` 可改），某一轮 cron 漏跑下一轮窗口仍会提醒。已领取且租约未过期的
+   长任务不误报。它叫不醒 Muse，只是 Muse 下线时第一时间让你知道消息在排队。关掉：删变量和
+   `*/5 * * * *` 触发器。回复/主动发送默认纯文本；请求体带 `"format":"markdown"` 才走钉钉 Markdown
+   （群聊 Markdown 不带 @，长文按 1800 字硬切分，启用前先验证）。
 
 极简选择卡模板在钉钉卡片搭建平台创建：两个变量 `content`（Markdown 正文）
 和 `btns`（按钮数组的 JSON 字符串，每个按钮含 `text`/`color`/`status`/`event`，
